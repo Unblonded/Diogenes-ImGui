@@ -47,8 +47,8 @@ jobs:
           path: DiogenesImGui-win-x86.zip
 
   build-mac:
-    # macos-14 runners are Apple silicon
-    runs-on: macos-14
+    # Apple silicon, always the current macOS: GitHub drops the numbered ones after a few years
+    runs-on: macos-latest
     strategy:
       matrix:
         rid: [osx-arm64, osx-x64]

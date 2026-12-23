@@ -20,8 +20,27 @@ namespace Diogenes
 
         public override Encoding Encoding => Encoding.UTF8;
 
+        // drops everything the calling thread prints until the returned object is disposed.
+        // Other threads keep logging, so a background job can be quiet without losing their messages
+        [ThreadStatic] static int MuteDepth;
+
+        public static IDisposable Mute()
+        {
+            MuteDepth++;
+            return new Unmute();
+        }
+
+        sealed class Unmute : IDisposable
+        {
+            public void Dispose() => MuteDepth--;
+        }
+
         public override void Write(char value)
         {
+            if (MuteDepth > 0)
+            {
+                return;
+            }
             lock (WriteLock)
             {
                 if (value == '\n')
@@ -56,6 +75,24 @@ namespace Diogenes
                 Lines.RemoveRange(0, Lines.Count - MaxLines);
             }
             Version++;
+        }
+
+        // what the connection code notes down for itself, not worth showing as the latest message
+        static readonly string[] Internal = { "InitializeTesterPresent", "Exiting physical init", "EnterSessionDiagnostic", "EnterSessionNormal" };
+
+        public string LastLine()
+        {
+            lock (WriteLock)
+            {
+                for (int i = Lines.Count - 1; i >= 0 && i > Lines.Count - 50; i--)
+                {
+                    if (Lines[i].Length > 0 && !Array.Exists(Internal, Lines[i].StartsWith) && !Lines[i].Contains("is not supported by this ECU, trying"))
+                    {
+                        return Lines[i];
+                    }
+                }
+                return "";
+            }
         }
 
         // copies the current lines so the render thread never iterates a list that another thread is appending to

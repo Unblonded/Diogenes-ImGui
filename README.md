@@ -1,8 +1,8 @@
 # Diogenes ImGui
 
-An ImGui front end for [CaesarSuite](https://github.com/jglim/CaesarSuite)'s Diogenes II, a tool for talking to Mercedes-Benz control units (ECUs) through a J2534 adapter using CBF files.
+A diagnosis program for Mercedes-Benz cars on Mac and Windows, for J2534 adapters like the Tactrix OpenPort 2.0. It is an ImGui front end for [CaesarSuite](https://github.com/jglim/CaesarSuite)'s Diogenes II.
 
-It shows everything from the CBF file in plain English.
+Press **Start diagnosis** and it finds every control unit in the car, reads their faults and opens them. Everything is shown in plain English.
 
 ## Download
 
@@ -18,7 +18,7 @@ Get the latest build from the [Releases](../../releases/latest) page. No .NET in
    brew install bisak/tap/openport-j2534
    ```
 5. Take any microSD card out of the OpenPort, plug it into the Mac and the car, and switch the ignition on.
-6. In Diogenes: open the ECU's CBF file, pick **Tactrix OpenPort 2.0** under Adapter, and press **Connect**.
+6. In Diogenes: pick **Tactrix OpenPort 2.0** at the top and press **Start diagnosis**.
 
 ### Windows
 
@@ -28,16 +28,40 @@ Download `DiogenesImGui-win-x86.zip`, unzip it, and run `DiogenesImGui.exe`. Kee
 
 Every push to this branch is built by GitHub Actions and published as a release (`v1.3.<build number>`). To publish a specific version instead, push a tag: `git tag v2.0.0 && git push origin v2.0.0`.
 
-## What's different from Diogenes II
+## What it does
 
-- **ImGui interface** (Silk.NET + ImGui.NET) instead of WinForms, scaled to the screen so it stays readable on 4K.
-- **Automatic German to English translation** of command names, descriptions, inputs, results, coding options and fault codes:
-  - uses the CBF's own English text table if it has one
-  - otherwise translates offline with a built-in automotive dictionary that also splits German compound words
-  - and refines the result with Google Translate in the background (cached, can be turned off under View)
-- **Simpler to use**: a three-step setup bar (open CBF, pick adapter, connect), commands grouped into plain categories and color-coded by risk, a confirmation before anything that changes the car, decoded results, and ECU error codes explained.
-- **New tabs**: read-only coding view that can read the current values from the car, and a searchable fault code list.
-- Advanced mode (View menu) brings back raw bytes, bit positions, connection parameters and a raw hex console.
+| Page | What it is for |
+| --- | --- |
+| **Quick test** | One click: finds all control units, reads their numbers and faults, and saves a report as a web page |
+| **Faults** | All stored faults of the car, erasing them |
+| **Live data** | Gauges and graphs of temperatures, pressures, speeds and more, can be recorded as CSV |
+| **Activations** | Switch parts on with one button: open or close the trunk, lower or raise each air strut, lights, horn, washers, locks, gauge test, radiator fan, fuel pump |
+| **Service** | When the next service is due, resetting it (with the oil used), undoing that, the service history, and teaching parts in after repairs |
+| **7G-Tronic** | The 722.9 gearbox: fluid temperature and level check, gears, pressures, adaptation |
+| **Control unit** | One control unit with its identification, faults, actual values, activations, procedures, coding and commands |
+| **Coding** | Read and change what a control unit is set up for. The old coding is saved first and can be put back |
+| **Commands, Memory, Flash** | The tools of Diogenes II |
+
+### With and without CBF files
+
+No CBF file is needed to find the control units, read and erase faults, and see engine and gearbox readings (OBD-II and the 722.9's fluid temperature are built in).
+
+Activations, service reset, coding, gearbox pressures and most values are only described in Mercedes' CBF files. Add the folder with yours in the settings: the right file for each control unit is then picked by itself, by its address and version. CBF and CFF files are Mercedes-Benz data and are not included.
+
+### Activations
+
+- Everything goes off again by itself, with **Stop**, or with the Esc key. It also goes off when the connection ends, because the control units take back control.
+- They don't start when the engine reports that the car is moving.
+- Anything that can trap someone (trunk, air suspension, seats, windows) asks every time and stops after 20 seconds at the latest (30 for teaching in the trunk lid). Never lower the suspension with someone under the car, or with the car on a jack or lift arms.
+- Functions that change the odometer, the VIN or the immobilizer are not offered as buttons.
+
+### What it can't do
+
+Guided tests, wiring diagrams and repair instructions are Mercedes' own content. SCN coding and key functions need Mercedes' servers. Coding of the engine and the gearbox is read-only.
+
+### Translation
+
+German names are translated automatically: with the CBF's own English texts if it has them, otherwise offline with a built-in automotive dictionary, and refined with Google Translate in the background (can be turned off in the settings).
 
 ## Adapters on a Mac
 
@@ -47,9 +71,9 @@ J2534 drivers are Windows DLLs, so a Mac needs a native driver built for its CPU
   ```
   brew install bisak/tap/openport-j2534
   ```
-  Plug the cable in, then press **Refresh** under Adapter. Diogenes finds it in `/opt/homebrew/lib` (or `/usr/local/lib`). Take any microSD card out of the cable first.
+  Plug the cable in, then choose **Look again** in the adapter list at the top. Diogenes finds it in `/opt/homebrew/lib` (or `/usr/local/lib`). Take any microSD card out of the cable first.
 - **Macchina M2 / A0**: [Macchina-J2534](https://github.com/rnd-ash/Macchina-J2534) installs into `~/.passthru/`, which Diogenes reads.
-- **Any other J2534 driver library**: press **Add driver...** under Adapter and pick its `.dylib`.
+- **Any other J2534 driver library**: choose **Add a driver file...** in the adapter list and pick its `.dylib`.
 
 Drivers listed in `~/.passthru/*.json` (`NAME`, `FUNCTION_LIB`) are assumed to use 32-bit integers, as the Macchina driver does. Add `"LONG_SIZE": 8` to the JSON for a driver built with the C `unsigned long` (64-bit on a Mac). Drivers found in the Homebrew folder or added by hand use the C size.
 
@@ -71,15 +95,18 @@ Requires the .NET 8 SDK. The Windows app is 32-bit because J2534 adapter drivers
 dotnet publish DiogenesImGui -c Release -r win-x86 --self-contained true -p:PublishSingleFile=true -o publish
 ```
 
-Run `publish/DiogenesImGui.exe` and keep `glfw3.dll` and `cimgui.dll` next to it. `DiogenesImGui.exe --demo` opens a small made-up ECU to try the interface without a CBF file.
+Run `publish/DiogenesImGui.exe` and keep `glfw3.dll` and `cimgui.dll` next to it. `DiogenesImGui.exe --simulate` starts with a simulated car to try everything without a cable, `--demo` also opens a small made-up control unit to try coding.
 
 On a Mac, `mac/build-app.sh` builds `publish-mac/Diogenes.app` for Apple silicon (`mac/build-app.sh osx-x64` for Intel), and `dotnet run --project DiogenesImGui -- --demo` runs it straight from the source.
 
-CBF and CFF files are Mercedes-Benz data and are not included.
-
 ## Status
 
-The CBF browsing and translation are tested with a real CBF file. On an M-chip Mac the connection code (J2534 driver, ISO-TP filter, UDS session, multi-frame replies) is tested against the openport-j2534 driver talking to its cable simulator, not yet against a real cable and car. Connecting, running commands, reading coding and memory, and flashing are ported from Diogenes II but have not yet been tested on a car. Flashing is experimental, as in the original.
+Not yet tested with a real cable and car. Tested so far:
+
+- all pages with the simulated car, using CBF files of nine control units
+- scanning, the quick test, live reading, activations and the service reset through the J2534 code on an M-chip Mac, against a stand-in driver built with the openport-j2534 header, and earlier against the openport-j2534 driver with its cable simulator
+
+Start with reading (quick test, live data) before you switch or change anything. Flashing is experimental, as in the original.
 
 ## License
 

@@ -14,12 +14,19 @@ namespace Diogenes
         public class Fault
         {
             public string Code;
-            public string Meaning;      // filled in on the main thread from Dtc, see VitalsTab
+            public string Raw;          // the code's bytes in hex, some CBFs list codes that way
             public DTC Dtc;             // matching code in the CBF, null when it isn't listed
+            public string Original;     // its German text, and its English one when the CBF has that too
+            public string English;
             public string EcuName;
             public byte Status;
             public bool Active;
             public bool Pending;
+
+            public string State => Active ? "Active now" : Pending ? "Pending" : "Stored";
+
+            // from the CBF, or the public standard when there is none. null when neither knows the code
+            public string Meaning => English ?? (string.IsNullOrWhiteSpace(Original) ? ObdCodes.Meaning(Code) : Tr.Text(Original));
         }
 
         public class Result
@@ -28,8 +35,40 @@ namespace Diogenes
             public string Error;
         }
 
-        // runs on a background thread
-        public static Result Read(BaseProtocol channel, ECU ecu, IEnumerable<DTC> knownCodes)
+        // runs on a background thread. ecuName is only shown next to the faults, knownCodes can be null when there is no CBF
+        public static Result Read(BaseProtocol channel, string ecuName, IEnumerable<DTC> knownCodes)
+        {
+            var result = ReadCodes(channel, ecuName);
+            Describe(result.Faults, knownCodes);
+            return result;
+        }
+
+        // finds each fault in a CBF's list. Longer matches first: with failure type, then without
+        public static void Describe(List<Fault> faults, IEnumerable<DTC> knownCodes)
+        {
+            if (knownCodes is null || faults.Count == 0)
+            {
+                return;
+            }
+            var lookup = BuildLookup(knownCodes);
+            foreach (var f in faults)
+            {
+                f.Dtc = Lookup(lookup, f.Code, f.Code.Substring(0, 5), f.Raw, f.Raw.Substring(0, 4));
+            }
+        }
+
+        // takes the texts along so the CBF doesn't have to stay in memory. Main thread, inside Tr.Use of that CBF
+        public static void TakeTexts(List<Fault> faults)
+        {
+            foreach (var f in faults.Where(f => f.Dtc != null))
+            {
+                f.Original = Tr.Original(f.Dtc.Description_CTF);
+                f.English = Tr.OfficialEnglish(f.Dtc.Description_CTF);
+                f.Dtc = null;
+            }
+        }
+
+        static Result ReadCodes(BaseProtocol channel, string ecuName)
         {
             var result = new Result();
             if (channel is null)
@@ -41,6 +80,11 @@ namespace Diogenes
             bool kwp = channel is KW2C3PE;
             byte[] request = kwp ? new byte[] { 0x18, 0x02, 0xFF, 0x00 } : new byte[] { 0x19, 0x02, 0xFF };
             byte[] response = channel.Send(request, true);
+            if (response is null || response.Length == 0)
+            {
+                // one lost or late answer shouldn't make it look like there is no result
+                response = channel.Send(request, true);
+            }
 
             if (response is null || response.Length == 0)
             {
@@ -49,12 +93,16 @@ namespace Diogenes
             }
             if (response[0] == 0x7F)
             {
+                // engines that only speak OBD-II still answer the emission fault requests
+                if (!kwp && ReadObd(channel, ecuName, result))
+                {
+                    return result;
+                }
                 byte code = response.Length > 2 ? response[2] : (byte)0;
                 result.Error = $"The ECU refused: {ServiceCategories.NegativeResponseMeaning(code)}";
                 return result;
             }
 
-            var lookup = BuildLookup(knownCodes);
             if (!kwp && response[0] == 0x59 && response.Length >= 3)
             {
                 // 59 02 <availability mask> then <3 byte code><status> per fault
@@ -75,8 +123,8 @@ namespace Diogenes
                         Active = (status & 0x01) != 0,
                         Pending = (status & 0x04) != 0 && (status & 0x08) == 0,
                     };
-                    fault.Dtc = Lookup(lookup, fault.Code, sae,$"{response[i]:X2}{response[i + 1]:X2}{response[i + 2]:X2}", $"{response[i]:X2}{response[i + 1]:X2}");
-                    fault.EcuName = ecu.Qualifier;
+                    fault.Raw = $"{response[i]:X2}{response[i + 1]:X2}{response[i + 2]:X2}";
+                    fault.EcuName = ecuName;
                     result.Faults.Add(fault);
                 }
             }
@@ -102,8 +150,8 @@ namespace Diogenes
                         Active = storage == 0x03,
                         Pending = storage == 0x02,
                     };
-                    fault.Dtc = Lookup(lookup, sae, hex);
-                    fault.EcuName = ecu.Qualifier;
+                    fault.Raw = hex;
+                    fault.EcuName = ecuName;
                     result.Faults.Add(fault);
                 }
             }
@@ -112,6 +160,38 @@ namespace Diogenes
                 result.Error = $"Unexpected answer: {BitUtility.BytesToHex(response, true)}";
             }
             return result;
+        }
+
+        // OBD-II services 03 (confirmed), 07 (pending) and 0A (permanent): <service + 40> <count> then 2 bytes per code
+        static bool ReadObd(BaseProtocol channel, string ecuName, Result result)
+        {
+            bool answered = false;
+            foreach (byte service in new byte[] { 0x03, 0x07, 0x0A })
+            {
+                byte[] response = channel.Send(new[] { service }, true);
+                if (response is null || response.Length < 2 || response[0] != service + 0x40)
+                {
+                    continue;
+                }
+                answered = true;
+                for (int i = 2; i + 1 < response.Length; i += 2)
+                {
+                    string code = Sae(response[i], response[i + 1]);
+                    if ((response[i] == 0 && response[i + 1] == 0) || result.Faults.Any(f => f.Code == code))
+                    {
+                        continue;
+                    }
+                    result.Faults.Add(new Fault
+                    {
+                        Code = code,
+                        Pending = service == 0x07,
+                        Status = (byte)(service == 0x07 ? 0x04 : 0x08),
+                        Raw = $"{response[i]:X2}{response[i + 1]:X2}",
+                        EcuName = ecuName,
+                    });
+                }
+            }
+            return answered;
         }
 
         // erases every stored and pending fault in this ECU (UDS 14 FF FF FF / KWP 14 FF 00), returns null when it worked
@@ -132,6 +212,11 @@ namespace Diogenes
             if (response[0] == 0x7F)
             {
                 byte code = response.Length > 2 ? response[2] : (byte)0;
+                // engines that only speak OBD-II have their own request for it
+                if (code == 0x11 && !(channel is KW2C3PE) && ClearObd(channel))
+                {
+                    return null;
+                }
                 return $"The ECU refused: {ServiceCategories.NegativeResponseMeaning(code)}";
             }
             if (response[0] != 0x54)
@@ -147,7 +232,7 @@ namespace Diogenes
 
         // some engine ECUs keep emission related pending codes until they get the OBD-II clear (service 04).
         // ECUs without OBD just refuse it, so this only logs and never fails the erase
-        static void ClearObd(BaseProtocol channel)
+        static bool ClearObd(BaseProtocol channel)
         {
             byte[] response = channel.Send(new byte[] { 0x04 }, true);
             string outcome = response is null || response.Length == 0 ? "no answer"
@@ -156,6 +241,7 @@ namespace Diogenes
                 : response[0] == 0x7F && response.Length > 2 ? $"refused: {ServiceCategories.NegativeResponseMeaning(response[2])}"
                 : $"unexpected answer {BitUtility.BytesToHex(response, true)}";
             Console.WriteLine($"  OBD-II clear (service 04): {outcome}");
+            return outcome == "done";
         }
 
         // first two bytes as an SAE code, e.g. 01 28 -> P0128

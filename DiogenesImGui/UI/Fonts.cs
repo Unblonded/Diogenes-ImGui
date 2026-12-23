@@ -146,6 +146,18 @@ namespace Diogenes.UI
         public static readonly string Terminal = Pick("\uE756", "\uEB8E");
         public static readonly string Code = Pick("\uE943", "\uE86F");
         public static readonly string Chart = Pick("\uE9D2", "\uE6E1");
+        public static readonly string CheckList = Pick("\uE9D5", "\uF0C5");
+        public static readonly string Tune = Pick("\uE9E9", "\uE429");
+        public static readonly string Tools = Pick("\uE90F", "\uE869");
+        public static readonly string Download = Pick("\uE896", "\uE2C4");
+        public static readonly string Book = Pick("\uE82D", "\uE865");
+        public static readonly string Save = Pick("\uE74E", "\uE161");
+        public static readonly string Record = Pick("\uE7C8", "\uE061");
+        public static readonly string Lock = Pick("\uE72E", "\uE897");
+        public static readonly string Delete = Pick("\uE74D", "\uE872");
+        public static readonly string History = Pick("\uE81C", "\uE889");
+        public static readonly string ChevronDown = Pick("\uE70D", "\uE5CF");
+        public static readonly string ChevronRight = Pick("\uE76C", "\uE5CC");
         public static readonly string Road = Pick("\uEC49", "\uEACD");
     }
 }

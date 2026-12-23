@@ -1,9 +1,9 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Threading.Tasks;
 using System.Numerics;
 using Caesar;
 using Diogenes.Translation;
@@ -12,9 +12,9 @@ using static Diogenes.VitalCatalog;
 
 namespace Diogenes.UI
 {
-    // New: a dashboard of the readings that matter for a quick health check (coolant, transmission
-    // fluid, battery...) found automatically in the CBF and polled live, plus quick facts (VIN,
-    // mileage, stored faults). Only read commands are ever sent from here.
+    // The live data page: the readings that matter for a quick health check (coolant, transmission
+    // fluid, battery...) found automatically in the open control units and polled live, plus quick facts
+    // (VIN, mileage, stored faults). Only read commands are ever sent from here.
     public class VitalsTab
     {
         // the graph is sampled from the smoothed value 10 times a second, so it scrolls evenly: 30 s on screen
@@ -90,24 +90,25 @@ namespace Diogenes.UI
         bool WasConnected = false;
         bool ReadInfoPending = false;
         bool ReadOncePending = false;
-        bool ReadFaultsPending = false;
-        bool ClearFaultsPending = false;
         DateTime NextPoll = DateTime.MinValue;
         DateTime LastPoll = DateTime.MinValue;
         int LastPollErrors = 0;
 
-        FaultMemoryReader.Result Faults = null;
-        bool ShowFaultList = false;
+        // writes every reading to a file while it runs
+        class Recording
+        {
+            public string Path;
+            public StreamWriter Writer;
+            public List<Tile> Tiles;
+            public DateTime Started;
+            public int Rows;
+        }
+        Recording Record = null;
 
         string AddSearch = "";
         bool LastUsUnits;
 
         public bool IsLive => Live && App.Connected;
-
-        // set by the --simulate command line option: no car, made-up readings
-        public static bool Simulate = false;
-        readonly Random SimRandom = new Random();
-        DateTime NextSimulation = DateTime.MinValue;
 
         public VitalsTab(App app)
         {
@@ -127,12 +128,14 @@ namespace Diogenes.UI
             Hidden.Clear();
             RequestCache.Clear();
             Slots = App.EcuSlots.ToList();
+            // the cards are made anew, so their columns are gone
+            StopRecording();
             if (Slots.Count == 0)
             {
                 Live = false;
-                Faults = null;
                 return;
             }
+            ReadInfoPending = App.Connected;
 
             foreach (var slot in Slots)
             {
@@ -142,9 +145,25 @@ namespace Diogenes.UI
                 }
             }
 
+            // The engine's standard OBD-II readings, for what its CBF describes differently than this engine has it
+            var standard = new List<Source>();
+            foreach (var slot in Slots.Where(s => !s.IsBuiltIn && s.SupportedPids != null))
+            {
+                var obd = BuiltInEcus.Create(BuiltInEcus.Engine);
+                using (Tr.Use(obd))
+                {
+                    var ecu = obd.CaesarECUs[0];
+                    standard.AddRange(FindReadableValues(ecu, ecu.GlobalDiagServices.Where(s => BuiltInEcus.IsSupported(s, slot.SupportedPids)), slot));
+                }
+            }
+            var fromCbfs = Sources.ToList();
+            Sources.AddRange(standard);
+
             foreach (var vital in All)
             {
-                var matches = Match(vital, Sources);
+                // the CBF's best match is the most exact one, but its further ones are less certain than a standard reading
+                var matches = Match(vital, fromCbfs);
+                matches.InsertRange(Math.Min(1, matches.Count), Match(vital, standard));
                 Source chosen = matches.FirstOrDefault();
                 if (Settings.VitalSources.TryGetValue(vital.Id, out string key))
                 {
@@ -179,31 +198,27 @@ namespace Diogenes.UI
                     Tiles.Add(new Tile { Source = source, Choices = new List<Source> { source } });
                 }
             }
-            StartScan();
         }
 
         // ------------------------------------------------------------ polling
 
-        // called every frame from Draw, so live updates pause while another tab is open
+        // live updates pause while another page is open, unless they are being recorded
+        public void TickWhileHidden()
+        {
+            if (Record != null)
+            {
+                Tick();
+            }
+        }
+
         void Tick()
         {
-            if (Simulate)
-            {
-                if (ClearFaultsPending)
-                {
-                    ClearFaultsPending = false;
-                    Faults = new FaultMemoryReader.Result();
-                }
-                SimulateReadings();
-                return;
-            }
             bool connected = App.Connected;
             if (connected && !WasConnected)
             {
                 // just connected: go live and grab the quick facts once
                 Live = Tiles.Count > 0;
                 ReadInfoPending = true;
-                Faults = null;
             }
             else if (!connected && WasConnected)
             {
@@ -220,62 +235,15 @@ namespace Diogenes.UI
                 }
             }
 
-            if (!connected || App.Busy)
+            if (!connected || App.BusyAtAll)
             {
                 return;
             }
             // button presses wait for the current live read to finish instead of being refused
-            if (ClearFaultsPending)
+            if (ReadInfoPending || ReadOncePending || (Live && DateTime.Now >= NextPoll))
             {
-                ClearFaults();
+                Poll(ReadInfoPending || ReadOncePending);
             }
-            else if (ReadInfoPending || ReadOncePending || ReadFaultsPending || (Live && DateTime.Now >= NextPoll))
-            {
-                Poll(ReadInfoPending || ReadOncePending, ReadInfoPending || ReadFaultsPending);
-            }
-        }
-
-        // smooth made-up values around typical readings, with the transmission running a bit hot so
-        // the warning colors show up
-        void SimulateReadings()
-        {
-            if (DateTime.Now < NextSimulation)
-            {
-                return;
-            }
-            NextSimulation = DateTime.Now.AddSeconds(Math.Max(0.25f, Settings.VitalsInterval));
-            LastPoll = DateTime.Now;
-            double t = ImGui.GetTime();
-            foreach (var tile in Tiles.Concat(InfoTiles))
-            {
-                string id = tile.Vital?.Id;
-                if (id == "vin")
-                {
-                    tile.Last = new Reading { Text = "WDD2040081A000000" };
-                    continue;
-                }
-                if (id == "gear" || id == "oillevel")
-                {
-                    tile.Last = new Reading { Text = id == "gear" ? "D" : "OK" };
-                    continue;
-                }
-                double typical = id switch
-                {
-                    "coolant" => 92, "trans" => 112, "oiltemp" => 104, "battery" => 14.1, "rpm" => 2300, "speed" => 88,
-                    "intake" => 36, "outside" => 21, "oilpressure" => 3200, "boost" => 1450, "load" => 34, "pedal" => 18,
-                    "fuel" => 41, "odometer" => 148213, _ => 50,
-                };
-                double wave = id == "odometer" ? 0 : 0.06 * Math.Sin(t * 0.6 + typical) + 0.015 * (SimRandom.NextDouble() - 0.5);
-                Apply(tile, new Reading { Number = typical * (1 + wave) });
-            }
-            Faults ??= new FaultMemoryReader.Result
-            {
-                Faults =
-                {
-                    new FaultMemoryReader.Fault { Code = "P012800", Meaning = "Coolant thermostat: temperature below regulating range (example)", Status = 0x0C, Pending = true },
-                    new FaultMemoryReader.Fault { Code = "U010087", Meaning = "Lost communication with the transmission control unit (example)", Status = 0x09, Active = true },
-                },
-            };
         }
 
         byte[] RequestFor(DiagService ds)
@@ -290,19 +258,16 @@ namespace Diogenes.UI
             return request;
         }
 
-        void Poll(bool includeInfo, bool includeFaults)
+        void Poll(bool includeInfo)
         {
             ReadInfoPending = false;
             ReadOncePending = false;
-            ReadFaultsPending = false;
             var tiles = includeInfo ? Tiles.Concat(InfoTiles).ToList() : Tiles.ToList();
             // one request per command per ECU, even when several cards show values from the same answer
             var requests = tiles.Select(t => (t.Source.Slot, t.Source.Service)).Distinct()
                 .Select(x => (x.Slot, x.Service, request: RequestFor(x.Service))).Where(x => x.request.Length > 0).ToList();
             var responses = new Dictionary<(EcuSlot, DiagService), byte[]>();
             var errors = new Dictionary<(EcuSlot, DiagService), string>();
-            var faultJobs = includeFaults ? Slots.Select(s => (slot: s, codes: s.Codes)).ToList() : null;
-            var faults = new List<(EcuSlot, FaultMemoryReader.Result)>();
 
             App.RunBackground("Reading vitals", () =>
             {
@@ -323,19 +288,6 @@ namespace Diogenes.UI
                         errors[(slot, ds)] = ex.Message;
                     }
                 }
-                foreach (var (slot, codes) in faultJobs ?? new List<(EcuSlot, List<DTC>)>())
-                {
-                    FaultMemoryReader.Result result;
-                    try
-                    {
-                        result = FaultMemoryReader.Read(slot.Channel, slot.Ecu, codes);
-                    }
-                    catch (Exception ex)
-                    {
-                        result = new FaultMemoryReader.Result { Error = ex.Message };
-                    }
-                    faults.Add((slot, result));
-                }
             }, () =>
             {
                 LastPoll = DateTime.Now;
@@ -353,56 +305,8 @@ namespace Diogenes.UI
                         Apply(tile, new Reading { Error = error });
                     }
                 }
-                if (faultJobs != null)
-                {
-                    SetFaults(faults);
-                }
+                WriteRecording();
             }, quiet: true);
-        }
-
-        void AskClearFaults()
-        {
-            // always answer the click: faults stay listed after disconnecting
-            if (!App.Connected && !Simulate)
-            {
-                App.ShowMessage("Not connected", "These faults were read earlier. Connect to the car to erase them.");
-                return;
-            }
-            App.ConfirmDangerous("Erase all fault codes?", $"This erases the stored and pending fault codes and their freeze frame data from {(Slots.Count > 1 ? $"all {Slots.Count} control units" : "this control unit")}. Faults that are still present will come back.", () => ClearFaultsPending = true);
-        }
-
-        // erases the fault memory of every connected ECU, then reads it back so the list shows what's left
-        void ClearFaults()
-        {
-            ClearFaultsPending = false;
-            var slots = Slots.ToList();
-            var errors = new List<string>();
-
-            App.RunBackground("Erasing fault codes", () =>
-            {
-                foreach (var slot in slots)
-                {
-                    string error;
-                    try
-                    {
-                        error = FaultMemoryReader.Clear(slot.Channel);
-                    }
-                    catch (Exception ex)
-                    {
-                        error = ex.Message;
-                    }
-                    Console.WriteLine($"Erase fault codes on {slot.Name}: {error ?? "done"}");
-                    if (error != null)
-                    {
-                        errors.Add($"{slot.Name}: {error}");
-                    }
-                }
-            }, () =>
-            {
-                // reported by SetFaults, once we know what's left
-                ClearErrors = errors;
-                ReadFaultsPending = true;
-            });
         }
 
         void Apply(Tile tile, Reading reading)
@@ -418,6 +322,9 @@ namespace Diogenes.UI
                     tile.Source = next;
                     tile.Last = null;
                     tile.ResetHistory();
+                    // no need to wait for the next round
+                    NextPoll = DateTime.MinValue;
+                    ReadInfoPending |= tile.Vital.Info;
                     return;
                 }
             }
@@ -435,76 +342,84 @@ namespace Diogenes.UI
             }
         }
 
-        // ECUs whose fault memory couldn't be read, shown next to the results
-        List<string> FaultErrors = new List<string>();
+        // ------------------------------------------------------------ recording and export
 
-        // ECUs that refused the last erase, null when no erase is waiting to be reported
-        List<string> ClearErrors = null;
-
-        void SetFaults(List<(EcuSlot slot, FaultMemoryReader.Result result)> perEcu)
+        // the readings on screen right now, for the test report
+        public List<(string name, string value)> Snapshot()
         {
-            var faults = new FaultMemoryReader.Result();
-            FaultErrors = new List<string>();
-            foreach (var (slot, result) in perEcu)
+            return Tiles.Concat(InfoTiles).Where(t => t.Last != null && t.Last.Error is null && t.Vital?.Id != "vin")
+                .Select(t => (TileName(t), $"{Display(t, out _, out _)} {(t.Last.Number is null ? "" : UnitLabel(t))}".Trim())).ToList();
+        }
+
+        void StartRecording()
+        {
+            string path = FileDialogs.SaveFile("Record the live readings to", "Spreadsheet (*.csv)|*.csv|All files (*.*)|*.*", $"Diogenes {DateTime.Now:yyyy-MM-dd HH.mm}.csv");
+            if (path is null)
             {
-                if (result.Error != null)
-                {
-                    FaultErrors.Add($"{slot.Name}: {result.Error}");
-                    continue;
-                }
-                // fault texts live in each ECU's own CBF
-                using (Tr.Use(slot.Container))
-                {
-                    foreach (var f in result.Faults)
-                    {
-                        f.Meaning = f.Dtc is null ? null : Tr.Ctf(f.Dtc.Description_CTF);
-                        faults.Faults.Add(f);
-                    }
-                }
+                return;
             }
-            if (perEcu.Count > 0 && FaultErrors.Count == perEcu.Count)
+            var tiles = Tiles.ToList();
+            StreamWriter writer = null;
+            try
             {
-                faults.Error = string.Join("\n", FaultErrors);
+                // the mark at the start makes Excel read it as UTF-8, otherwise it garbles the degree signs
+                writer = new StreamWriter(path, false, new System.Text.UTF8Encoding(true));
+                writer.WriteLine(string.Join(",", new[] { "Time", "Seconds" }.Concat(tiles.Select(t => TileName(t) + (UnitLabel(t).Length > 0 ? $" [{UnitLabel(t)}]" : ""))).Select(Quoted)));
             }
-            Faults = faults;
-            ShowFaultList = faults.Faults.Count > 0;
-            if (faults.Error != null)
+            catch (Exception ex)
             {
-                Console.WriteLine($"Fault memory: {faults.Error}");
+                writer?.Dispose();
+                App.ShowMessage("Could not start recording", ex.Message);
+                return;
             }
-            else
+            Record = new Recording { Path = path, Writer = writer, Tiles = tiles, Started = DateTime.Now };
+            Live = true;
+            Console.WriteLine($"Recording to {path}");
+        }
+
+        static string Quoted(string text) => $"\"{(text ?? "").Replace("\"", "\"\"")}\"";
+
+        void WriteRecording()
+        {
+            if (Record is null)
             {
-                Console.WriteLine(faults.Faults.Count == 0 ? "Fault memory: no faults stored" : $"Fault memory: {faults.Faults.Count} fault(s) stored");
-                foreach (var f in faults.Faults)
-                {
-                    Console.WriteLine($"  {f.EcuName} {f.Code}{(f.Active ? " (active)" : "")}: {f.Meaning ?? "not listed in the CBF"}");
-                }
+                return;
             }
-            if (ClearErrors != null)
+            var cells = new List<string> { DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), (DateTime.Now - Record.Started).TotalSeconds.ToString("0.00", CultureInfo.InvariantCulture) };
+            foreach (var tile in Record.Tiles)
             {
-                ReportClear(faults);
-                ClearErrors = null;
+                cells.Add(tile.Last?.Number is double n ? ToDisplay(n, tile.Source.UnitText, Settings.UsUnits).value.ToString("0.###", CultureInfo.InvariantCulture)
+                    : tile.Last?.Error is null && tile.Last?.Text != null ? Quoted(tile.Last.Text) : "");
+            }
+            try
+            {
+                Record.Writer.WriteLine(string.Join(",", cells));
+                Record.Rows++;
+            }
+            catch (Exception ex)
+            {
+                App.ShowMessage("Recording stopped", ex.Message);
+                StopRecording();
             }
         }
 
-        void ReportClear(FaultMemoryReader.Result left)
+        public void StopRecording()
         {
-            var lines = new List<string>(ClearErrors);
-            if (left.Error != null)
+            if (Record is null)
             {
-                lines.Add($"Couldn't read the fault memory back: {left.Error}");
+                return;
             }
-            else if (left.Faults.Count > 0)
+            var record = Record;
+            Record = null;
+            try
             {
-                lines.Add($"{left.Faults.Count} fault(s) are back after the erase, so the problem is probably still there:");
-                lines.AddRange(left.Faults.Select(f => $"{f.EcuName} {f.Code} ({(f.Active ? "active" : f.Pending ? "pending" : "stored")})"));
-                if (left.Faults.Any(f => f.Pending))
-                {
-                    lines.Add("Pending means the ECU saw the problem again since the erase. It goes away by itself if the problem doesn't come back over the next drive cycles.");
-                }
+                record.Writer.Dispose();
+                Console.WriteLine($"Recorded {record.Rows} rows to {record.Path}");
             }
-            App.ShowMessage(ClearErrors.Count > 0 ? "Some fault codes were not erased" : "Fault codes erased",
-                lines.Count > 0 ? string.Join("\n", lines) : "No faults are stored any more.");
+            catch (Exception ex)
+            {
+                Console.WriteLine($"The end of the recording could not be saved: {ex.Message}");
+            }
         }
 
         // ------------------------------------------------------------ evaluation
@@ -731,9 +646,9 @@ namespace Diogenes.UI
             ImGui.Spacing();
             DrawQuickFacts();
             ImGui.Spacing();
-            DrawCoverage();
-            ImGui.Spacing();
             DrawTiles();
+            ImGui.Spacing();
+            DrawCoverage();
             ImGui.Spacing();
             DrawHidden();
         }
@@ -743,11 +658,11 @@ namespace Diogenes.UI
             bool connected = App.Connected;
 
             Fonts.Push(Fonts.Title);
-            ImGui.TextUnformatted("Vehicle health");
+            ImGui.TextUnformatted("Live data");
             Fonts.Pop();
             ImGui.SameLine();
             ImGui.SetCursorPosY(ImGui.GetCursorPosY() + (FontHeight(Fonts.Title) - ImGui.GetTextLineHeight()) * 0.5f);
-            DrawOverallStatus();
+            DrawOverallStatus(ImGui.GetCursorPosY());
 
             // controls
             if (Live)
@@ -766,11 +681,11 @@ namespace Diogenes.UI
                 }
                 if (!connected)
                 {
-                    Widgets.Tooltip("Connect to the car first (step 3 at the top)");
+                    Widgets.Tooltip("Connect to the car first");
                 }
             }
             ImGui.SameLine();
-            if (Widgets.Button($"{Icons.Refresh}  Read once", connected && !Live && !ReadOncePending, Live ? "Already reading live" : "Connect to the car first (step 3 at the top)"))
+            if (Widgets.Button($"{Icons.Refresh}  Read once", connected && !Live && !ReadOncePending, Live ? "Already reading live" : "Connect to the car first"))
             {
                 ReadOncePending = true;
             }
@@ -786,37 +701,50 @@ namespace Diogenes.UI
                 Settings.Save();
             }
             Widgets.Tooltip("How often live values are read. Faster is smoother but keeps the bus busier.");
-            ImGui.SameLine();
-            bool us = Settings.UsUnits;
-            if (ImGui.Checkbox("°F / mph / psi", ref us))
+            Widgets.SameLineFor("Stop recording  00:00    ");
+            if (Record != null)
             {
-                Settings.UsUnits = us;
-                Settings.Save();
+                if (Widgets.ColoredButton($"{Icons.Stop}  Stop recording  {(DateTime.Now - Record.Started):mm\\:ss}", Theme.Bad))
+                {
+                    string path = Record.Path;
+                    int rows = Record.Rows;
+                    StopRecording();
+                    App.ShowMessage("Recording saved", $"{rows} rows in {path}\n\nIt opens in Excel, Numbers or any other spreadsheet.");
+                }
             }
-
-            ImGui.SameLine();
-            if (IsLive || Simulate)
+            else if (Widgets.Button($"{Icons.Record}  Record...", connected && Tiles.Count > 0 && !App.Busy, "Connect to the car first"))
             {
-                Widgets.StatusDot(LastPollErrors > 0 ? Theme.Warn : Theme.Good, pulse: true);
+                StartRecording();
+            }
+            Widgets.Tooltip(Record is null ? "Writes every reading to a spreadsheet file, for example during a test drive" : "Keeps going while you are on other pages");
+
+            Widgets.SameLineFor("Live  -  updated 0.0 s ago    ");
+            if (IsLive)
+            {
+                Widgets.StatusDot(LastPollErrors > 0 ? Theme.Warn : Theme.Good, pulse: true, framed: true);
+                ImGui.AlignTextToFramePadding();
                 ImGui.TextDisabled(LastPoll == DateTime.MinValue ? "Live" : $"Live  -  updated {(DateTime.Now - LastPoll).TotalSeconds:0.0} s ago");
-                Widgets.Tooltip("Live reading pauses while you are on another tab.");
+                Widgets.Tooltip("Live reading pauses while you are on another page, unless you are recording.");
             }
             else if (!connected)
             {
-                ImGui.TextDisabled("Offline - showing what this ECU can report");
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextDisabled("Not connected, showing what can be read");
             }
         }
 
-        void DrawOverallStatus()
+        // y = where the labels go to be level with the title, SameLine alone would put them at the top of the line
+        void DrawOverallStatus(float y)
         {
-            if (Simulate)
+            if (App.IsDemoCar)
             {
-                Widgets.Pill("Simulated - not real data", Theme.Accent2);
+                Widgets.Pill("Demo car, not real data", Theme.Accent2);
                 ImGui.SameLine();
+                ImGui.SetCursorPosY(y);
             }
-            else if (!App.Connected)
+            if (!App.Connected)
             {
-                Widgets.Pill("Offline", Theme.Dim);
+                Widgets.Pill("Not connected", Theme.Dim);
                 return;
             }
             int bad = 0, warn = 0, read = 0;
@@ -836,7 +764,6 @@ namespace Diogenes.UI
                     }
                 }
             }
-            int activeFaults = Faults?.Faults.Count(f => f.Active) ?? 0;
             if (bad > 0)
             {
                 Widgets.Pill($"{Icons.Error}  {bad} reading{(bad == 1 ? "" : "s")} need attention", Theme.Bad);
@@ -853,23 +780,18 @@ namespace Diogenes.UI
             {
                 Widgets.Pill($"{Icons.Check}  Readings look good", Theme.Good);
             }
-            if (activeFaults > 0)
-            {
-                ImGui.SameLine();
-                Widgets.Pill($"{activeFaults} active fault{(activeFaults == 1 ? "" : "s")}", Theme.Bad);
-            }
         }
 
         void DrawQuickFacts()
         {
             float height = ImGui.GetTextLineHeightWithSpacing() * 1.2f + FontHeight(Fonts.DisplaySmall) + ImGui.GetStyle().WindowPadding.Y * 2 + Widgets.S(6);
             float badge = Widgets.S(46);
-            if (!ImGui.BeginTable("facts", 4, ImGuiTableFlags.SizingStretchSame))
+            if (!ImGui.BeginTable("facts", ImGui.GetContentRegionAvail().X > Widgets.S(860) ? 4 : 2, ImGuiTableFlags.SizingStretchSame))
             {
                 return;
             }
 
-            void Fact(string id, string icon, Vector4 color, string label, Action value)
+            void Fact(string id, string icon, Vector4 color, string label, Action value, Action onClick = null)
             {
                 ImGui.TableNextColumn();
                 Widgets.BeginCard($"fact_{id}", new Vector2(0, height));
@@ -880,16 +802,21 @@ namespace Diogenes.UI
                 ImGui.TextDisabled(label);
                 value();
                 ImGui.EndGroup();
+                if (onClick != null && ImGui.IsWindowHovered())
+                {
+                    ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+                    if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+                    {
+                        onClick();
+                    }
+                }
                 Widgets.EndCard(color);
             }
 
-            string ecuLine = Ctx.PrimaryVariant != null ? App.VariantName(Ctx.PrimaryVariant) : Tr.Ctf(Ctx.PrimaryEcu.EcuDescription_CTF, Tr.Kind.Sentence).Split('\n')[0].Trim();
             Fact("ecu", Icons.Chip, Theme.Accent2, Slots.Count > 1 ? $"{Slots.Count} control units" : "Control unit", () =>
             {
-                Fonts.Push(Fonts.DisplaySmall);
-                ImGui.TextUnformatted(Slots.Count > 1 ? $"{Ctx.PrimaryEcu.Qualifier} +{Slots.Count - 1}" : Ctx.PrimaryEcu.Qualifier);
-                Fonts.Pop();
-                Widgets.Tooltip(Slots.Count > 1 ? string.Join("\n", Slots.Select(s => s.Name + (s.IsPrimary ? " (main)" : ""))) : ecuLine);
+                FactValue(Slots.Count > 1 ? $"{ShortName(Slots[0])} +{Slots.Count - 1}" : ShortName(Slots[0]));
+                Widgets.Tooltip(string.Join("\n", Slots.Select(s => $"{App.EcuTitle(s)}{(s.IsPrimary ? " (main)" : "")}{(s.Error is null ? "" : $": {s.Error}")}")));
             });
 
             foreach (string id in new[] { "vin", "odometer" })
@@ -898,16 +825,20 @@ namespace Diogenes.UI
                 var tile = InfoTiles.FirstOrDefault(t => t.Vital == vital);
                 Fact(id, id == "vin" ? Icons.Key : Icons.Road, Theme.Accent, vital.Label, () =>
                 {
+                    if (id == "vin" && App.Vin != null && tile?.Last?.Text?.Length != 17)
+                    {
+                        // known from the quick test
+                        FactValue(App.Vin);
+                        return;
+                    }
                     if (tile is null)
                     {
-                        ImGui.TextDisabled("not available from this ECU");
+                        ImGui.TextDisabled("not available here");
                         return;
                     }
                     string value = Display(tile, out _, out string note);
                     string unit = tile.Last?.Number != null ? UnitLabel(tile) : "";
-                    Fonts.Push(Fonts.DisplaySmall);
-                    ImGui.TextUnformatted($"{value} {unit}".Trim());
-                    Fonts.Pop();
+                    FactValue($"{value} {unit}".Trim());
                     if (ImGui.BeginPopupContextItem($"copy_{id}"))
                     {
                         if (ImGui.MenuItem($"{Icons.Copy}  Copy"))
@@ -920,128 +851,42 @@ namespace Diogenes.UI
                 });
             }
 
-            Vector4 faultColor = Faults is null || Faults.Error != null ? Theme.Dim
-                : Faults.Faults.Count == 0 ? Theme.Good
-                : Faults.Faults.Any(f => f.Active) ? Theme.Bad : Theme.Warn;
-            Fact("faults", Faults != null && Faults.Error is null && Faults.Faults.Count == 0 ? Icons.CheckCircle : Icons.Warning, faultColor, "Fault memory", () =>
+            bool tested = App.Units.Any(u => u.Tested != null && u.Error is null);
+            int faults = App.TotalFaults;
+            int active = App.Units.Sum(u => u.Faults?.Count(f => f.Active) ?? 0);
+            Vector4 faultColor = !tested ? Theme.Dim : faults == 0 ? Theme.Good : active > 0 ? Theme.Bad : Theme.Warn;
+            Fact("faults", tested && faults == 0 ? Icons.CheckCircle : Icons.Warning, faultColor, "Stored faults", () =>
             {
                 Fonts.Push(Fonts.DisplaySmall);
-                ImGui.PushStyleColor(ImGuiCol.Text, faultColor == Theme.Dim ? Theme.Text : faultColor);
-                if (Faults is null)
-                {
-                    ImGui.TextUnformatted("--");
-                }
-                else if (Faults.Error != null)
-                {
-                    ImGui.TextUnformatted("Couldn't read");
-                }
-                else if (Faults.Faults.Count == 0)
-                {
-                    ImGui.TextUnformatted("All clear");
-                }
-                else
-                {
-                    int active = Faults.Faults.Count(f => f.Active);
-                    ImGui.TextUnformatted(active > 0 ? $"{Faults.Faults.Count} stored, {active} active" : $"{Faults.Faults.Count} stored");
-                }
+                ImGui.PushStyleColor(ImGuiCol.Text, !tested ? Theme.Text : faultColor);
+                ImGui.TextUnformatted(!tested ? "--" : faults == 0 ? "None" : active > 0 ? $"{faults}, {active} active" : $"{faults}");
                 ImGui.PopStyleColor();
                 Fonts.Pop();
-                Widgets.Tooltip(Faults?.Error ?? "Faults stored in this ECU");
-
-                ImGui.SameLine();
-                if (Widgets.Button(Icons.Refresh, App.Connected && !ReadFaultsPending, "Connect to the car first (step 3 at the top)"))
-                {
-                    ReadFaultsPending = true;
-                }
-                Widgets.Tooltip("Read fault memory again");
-                if (Faults != null && Faults.Faults.Count > 0)
-                {
-                    ImGui.SameLine();
-                    if (ImGui.Button(ShowFaultList ? "Hide" : "Show"))
-                    {
-                        ShowFaultList = !ShowFaultList;
-                    }
-                }
-            });
+                Widgets.Tooltip(tested ? "From every control unit read so far, click to see them. The quick test reads all of them." : "Read when connecting");
+            }, () => App.CurrentPage = Page.Faults);
 
             ImGui.EndTable();
-
-            if (ShowFaultList && Faults != null && Faults.Faults.Count > 0)
-            {
-                ImGui.Spacing();
-                DrawFaultList();
-            }
         }
 
-        void DrawFaultList()
+        // in the big digits when they fit on the card, a VIN often doesn't
+        static void FactValue(string text)
         {
-            float rowHeight = ImGui.GetTextLineHeightWithSpacing() + ImGui.GetStyle().CellPadding.Y * 2;
-            float height = Math.Min(Widgets.S(320), rowHeight * (Faults.Faults.Count + 1) + ImGui.GetStyle().WindowPadding.Y * 2 + ImGui.GetTextLineHeightWithSpacing() * 2);
-            Widgets.BeginCard("faultlist_card", new Vector2(0, height));
-            Widgets.SectionTitle(Icons.Warning, "Stored faults");
-            float eraseWidth = Widgets.S(110);
-            ImGui.SameLine();
-            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - eraseWidth);
-            if (Widgets.ColoredButton("Erase all", Theme.Bad, new Vector2(eraseWidth, 0)))
-            {
-                AskClearFaults();
-            }
-            Widgets.Tooltip("Erase the stored and pending fault codes");
-            if (ImGui.BeginTable("faultlist", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY))
-            {
-                ImGui.TableSetupScrollFreeze(0, 1);
-                ImGui.TableSetupColumn("ECU", ImGuiTableColumnFlags.WidthFixed, Widgets.S(110));
-                ImGui.TableSetupColumn("Code", ImGuiTableColumnFlags.WidthFixed, Widgets.S(110));
-                ImGui.TableSetupColumn("State", ImGuiTableColumnFlags.WidthFixed, Widgets.S(130));
-                ImGui.TableSetupColumn("Meaning", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableHeadersRow();
-                foreach (var f in Faults.Faults)
-                {
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-                    ImGui.TextDisabled(f.EcuName ?? "");
-                    ImGui.TableNextColumn();
-                    Fonts.Push(Fonts.Mono);
-                    ImGui.TextUnformatted(f.Code);
-                    Fonts.Pop();
-                    ImGui.TableNextColumn();
-                    if (f.Active)
-                    {
-                        Widgets.Pill("Active now", Theme.Bad);
-                    }
-                    else if (f.Pending)
-                    {
-                        Widgets.Pill("Pending", Theme.Warn);
-                    }
-                    else
-                    {
-                        Widgets.Pill("Stored", Theme.Dim);
-                    }
-                    Widgets.Tooltip($"Status byte 0x{f.Status:X2}");
-                    ImGui.TableNextColumn();
-                    if (f.Meaning is null)
-                    {
-                        Widgets.Dim("Not described in this CBF - look the code up online.");
-                    }
-                    else
-                    {
-                        ImGui.TextWrapped(f.Meaning);
-                    }
-                }
-                ImGui.EndTable();
-            }
-            Widgets.EndCard();
-            foreach (string error in FaultErrors)
-            {
-                Widgets.Colored(Theme.Warn, $"{Icons.Warning}  Couldn't read {error}");
-            }
-            ImGui.TextDisabled("To clear them, open that ECU's CBF as the main file and use the Commands tab (search \"clear\" or \"löschen\"), after noting them down.");
+            float width = ImGui.GetContentRegionAvail().X;
+            Fonts.Push(Fonts.DisplaySmall);
+            bool fits = ImGui.CalcTextSize(text).X <= width;
+            Fonts.Pop();
+            Fonts.Push(fits ? Fonts.DisplaySmall : Fonts.Semibold);
+            Widgets.Clipped(text, width);
+            Fonts.Pop();
         }
+
+        // fits on a small card, "Engine" instead of "Engine (built in, OBD-II)"
+        static string ShortName(EcuSlot slot) => App.EcuTitle(slot).Split(" (")[0];
 
         void DrawTiles()
         {
             Widgets.SectionTitle(Icons.Pulse, "Live readings");
-            Widgets.Help("Found automatically in this CBF. Use the ... button on a card to pick a different source value or hide it. Colors: green OK, yellow worth watching, red act now. Limits are general guidance, check your car's specifications.");
+            Widgets.Help("Found automatically in the open control units. Use the ... button on a card to pick a different source value or hide it. Colors: green OK, yellow worth watching, red act now. Limits are general guidance, check your car's specifications.");
 
             float cardWidth = Widgets.S(300);
             int columns = Math.Max(1, (int)(ImGui.GetContentRegionAvail().X / cardWidth));
@@ -1068,7 +913,7 @@ namespace Diogenes.UI
             }
             if (Tiles.Count == 0)
             {
-                Widgets.Dim("None of the usual live readings were found in this CBF. Use \"Add a value\" to put any readable value on the dashboard.");
+                Widgets.Dim("None of the usual live readings were found here. Use \"Add a value\" to put any readable value on the dashboard.");
             }
         }
 
@@ -1077,7 +922,7 @@ namespace Diogenes.UI
         {
             bool changed = false;
             tile.Ease(ImGui.GetIO().DeltaTime, Settings.VitalsInterval);
-            if (tile.Shown is double shownNow && (IsLive || Simulate) && ImGui.GetTime() >= tile.NextSample)
+            if (tile.Shown is double shownNow && IsLive && ImGui.GetTime() >= tile.NextSample)
             {
                 tile.NextSample = ImGui.GetTime() + HistorySampleSeconds;
                 tile.Sample((float)ToDisplay(shownNow, tile.Source.UnitText, Settings.UsUnits).value);
@@ -1156,7 +1001,7 @@ namespace Diogenes.UI
             Vector4 pillColor = error ? Theme.Dim : color;
             if (pill is null && tile.Last == null)
             {
-                pill = App.Connected ? (Live ? "reading..." : "press Go live") : "offline";
+                pill = App.Connected ? (Live ? "reading..." : "press Go live") : "not connected";
                 pillColor = Theme.Dim;
             }
             if (pill != null)
@@ -1178,13 +1023,14 @@ namespace Diogenes.UI
             float sparkTop = center.Y + radius + Widgets.S(22);
             ImGui.SetCursorScreenPos(new Vector2(winPos.X + style.WindowPadding.X, sparkTop));
             var sparkColor = tile.Last == null || error ? Theme.Accent : color;
-            if (tile.HistoryCount > 1)
+            // after "Reset min / max" the graph restarts before the next reading brings a new min and max
+            if (tile.HistoryCount > 1 && tile.Min is double lowest && tile.Max is double highest)
             {
-                float lo = (float)tile.Min.Value, hi = (float)tile.Max.Value;
+                float lo = (float)lowest, hi = (float)highest;
                 float pad = Math.Max((hi - lo) * 0.15f, 0.5f);
                 int offset = tile.HistoryCount < HistoryLength ? 0 : tile.HistoryHead;
                 Widgets.Sparkline("##history", tile.History, tile.HistoryCount, offset, lo - pad, hi + pad, sparkColor, new Vector2(width - style.WindowPadding.X * 2, Widgets.S(34)));
-                ImGui.TextDisabled($"min {FormatNumber(tile.Min.Value)}   max {FormatNumber(tile.Max.Value)}");
+                ImGui.TextDisabled($"min {FormatNumber(lowest)}   max {FormatNumber(highest)}");
                 DrawEcuTag(tile, width);
             }
             else
@@ -1258,7 +1104,7 @@ namespace Diogenes.UI
             float plusHeight = FontHeight(Fonts.Display);
             Centered(Fonts.Display, "+", color, centerX, centerY - plusHeight * 0.9f);
             Centered(Fonts.Semibold, "Add a value", hovered ? Theme.Text : Theme.Dim, centerX, centerY + Widgets.S(4));
-            Centered(ImGui.GetFont(), $"{Sources.Count} readable values in this CBF", Theme.Dim, centerX, centerY + Widgets.S(4) + ImGui.GetTextLineHeightWithSpacing() * 1.1f);
+            Centered(ImGui.GetFont(), $"{Sources.Count} readable values", Theme.Dim, centerX, centerY + Widgets.S(4) + ImGui.GetTextLineHeightWithSpacing() * 1.1f);
             if (clicked)
             {
                 AddSearch = "";
@@ -1311,266 +1157,72 @@ namespace Diogenes.UI
             {
                 return;
             }
-            string tag = tile.Source.EcuName;
+            string tag = tile.Source.Slot is null ? tile.Source.EcuName : ShortName(tile.Source.Slot);
             ImGui.SameLine(width - ImGui.CalcTextSize(tag).X - ImGui.GetStyle().WindowPadding.X);
             ImGui.TextDisabled(tag);
         }
 
-        // ------------------------------------------------------------ coverage: which ECUs are loaded and what's still missing
-
-        class Suggestion
-        {
-            public string Path;
-            public string EcuName;
-            public string Description;
-            public HashSet<string> Provides = new HashSet<string>();
-        }
-
-        // what each CBF on disk can provide, kept for the session (null = not useful or unreadable)
-        static readonly Dictionary<string, Suggestion> ScanCache = new Dictionary<string, Suggestion>(StringComparer.OrdinalIgnoreCase);
-        List<string> ScanFiles = new List<string>();
-        int ScanGeneration = 0;
-        int ScanPending = 0;
-
-        static string ScanKey(string path)
-        {
-            var info = new FileInfo(path);
-            return $"{path}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
-        }
-
-        // looks at the other CBF files in the folders you open CBFs from, to suggest ones that fill the gaps
-        void StartScan()
-        {
-            var loaded = new HashSet<string>(Slots.Select(s => s.Path).Where(p => p != null), StringComparer.OrdinalIgnoreCase);
-            var folders = Slots.Select(s => s.Path).Concat(Settings.RecentCbfFiles)
-                .Where(p => !string.IsNullOrEmpty(p)).Select(p => System.IO.Path.GetDirectoryName(p))
-                .Where(d => d != null && Directory.Exists(d)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            var files = new List<string>();
-            foreach (string folder in folders)
-            {
-                try
-                {
-                    files.AddRange(Directory.EnumerateFiles(folder, "*.cbf"));
-                }
-                catch (Exception)
-                {
-                    // unreadable folder, skip it
-                }
-            }
-            ScanFiles = files.Distinct(StringComparer.OrdinalIgnoreCase).Where(f => !loaded.Contains(f)).Take(80).ToList();
-            var toScan = ScanFiles.Where(f => !ScanCache.ContainsKey(ScanKey(f))).ToList();
-            int generation = ++ScanGeneration;
-            ScanPending = toScan.Count;
-            if (toScan.Count == 0)
-            {
-                return;
-            }
-            Task.Run(() =>
-            {
-                foreach (string file in toScan)
-                {
-                    if (generation != ScanGeneration)
-                    {
-                        return;
-                    }
-                    CaesarContainer container = null;
-                    try
-                    {
-                        byte[] bytes = File.ReadAllBytes(file);
-                        if (CaesarContainer.VerifyChecksum(bytes, out _))
-                        {
-                            // the parser prints debug notes for some files, keep them out of the Messages panel
-                            var output = Console.Out;
-                            Console.SetOut(TextWriter.Null);
-                            try
-                            {
-                                container = new CaesarContainer(bytes);
-                            }
-                            finally
-                            {
-                                Console.SetOut(output);
-                            }
-                        }
-                    }
-                    catch (Exception)
-                    {
-                        container = null;
-                    }
-                    string key = ScanKey(file);
-                    App.OnMainThread(() =>
-                    {
-                        ScanCache[key] = container is null ? null : Analyze(file, container);
-                        if (generation == ScanGeneration)
-                        {
-                            ScanPending = Math.Max(0, ScanPending - 1);
-                        }
-                    });
-                }
-            });
-        }
-
-        static Suggestion Analyze(string path, CaesarContainer container)
-        {
-            var ecu = container.CaesarECUs.FirstOrDefault();
-            if (ecu is null)
-            {
-                return null;
-            }
-            var suggestion = new Suggestion { Path = path, EcuName = ecu.Qualifier };
-            using (Tr.Use(container))
-            {
-                suggestion.Description = Tr.Ctf(ecu.EcuDescription_CTF, Tr.Kind.Sentence).Split('\n')[0].Trim();
-                var sources = FindReadableValues(ecu, ecu.GlobalDiagServices, null, translate: false);
-                foreach (var vital in All.Where(v => !v.Info))
-                {
-                    if (Match(vital, sources).Count > 0)
-                    {
-                        suggestion.Provides.Add(vital.Id);
-                    }
-                }
-            }
-            return suggestion.Provides.Count > 0 ? suggestion : null;
-        }
+        // ------------------------------------------------------------ what else could be shown
 
         void DrawCoverage()
         {
             var keyVitals = All.Where(v => !v.Info).ToList();
             var missing = Missing.Where(v => !v.Info).ToList();
-            int have = keyVitals.Count - missing.Count;
-            var loadedNames = new HashSet<string>(Slots.Select(s => s.Name));
-
-            // CBFs on disk that add something still missing, most useful first
+            if (missing.Count == 0)
+            {
+                return;
+            }
+            // the user's CBFs that add something still missing, ones for control units in this car first
             var missingIds = new HashSet<string>(missing.Select(v => v.Id));
-            var suggestions = ScanFiles.Select(f => ScanCache.TryGetValue(ScanKey(f), out var s) ? s : null)
-                .Where(s => s != null && !loadedNames.Contains(s.EcuName) && s.Provides.Overlaps(missingIds))
-                .GroupBy(s => s.EcuName).Select(g => g.First())
-                .OrderByDescending(s => s.Provides.Count(missingIds.Contains)).ToList();
+            var open = new HashSet<string>(Slots.Select(s => s.Name));
+            var inCar = new HashSet<string>(App.Units.Where(u => u.Cbf != null).Select(u => u.Cbf.EcuName));
+            var suggestions = CbfLibrary.Entries.Where(e => !open.Contains(e.EcuName) && e.Provides.Any(missingIds.Contains))
+                .GroupBy(e => e.EcuName).Select(g => g.First())
+                .OrderByDescending(e => inCar.Contains(e.EcuName)).ThenByDescending(e => e.Provides.Count(missingIds.Contains)).ToList();
 
             ImGui.PushStyleColor(ImGuiCol.ChildBg, Theme.Card);
             ImGui.BeginChild("coverage", Vector2.Zero, ImGuiChildFlags.Border | ImGuiChildFlags.AutoResizeY, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
-
-            // title, count and progress bar
-            Widgets.SectionTitle(Icons.Car, "Control units");
-            ImGui.SameLine();
-            var countColor = missing.Count == 0 ? Theme.Good : Theme.Accent;
-            ImGui.PushStyleColor(ImGuiCol.Text, countColor);
-            ImGui.TextUnformatted($"{have} of {keyVitals.Count} key readings available");
-            ImGui.PopStyleColor();
-            ImGui.SameLine();
+            Widgets.Heading($"More readings  ({keyVitals.Count - missing.Count} of {keyVitals.Count} shown)");
+            foreach (var s in suggestions.Take(6))
             {
-                float barWidth = Widgets.S(180), barHeight = Widgets.S(6);
-                var p = ImGui.GetCursorScreenPos() + new Vector2(0, (ImGui.GetTextLineHeight() - barHeight) * 0.5f);
-                var draw = ImGui.GetWindowDrawList();
-                draw.AddRectFilled(p, p + new Vector2(barWidth, barHeight), Theme.U32(Theme.Track), barHeight);
-                draw.AddRectFilled(p, p + new Vector2(Math.Max(barHeight, barWidth * have / Math.Max(1, keyVitals.Count)), barHeight), Theme.U32(countColor), barHeight);
-                ImGui.Dummy(new Vector2(barWidth, ImGui.GetTextLineHeight()));
-            }
-
-            // loaded ECUs as chips
-            for (int i = 0; i < Slots.Count; i++)
-            {
-                var slot = Slots[i];
-                ImGui.PushID(i);
-                var dot = slot.Connected ? Theme.Good : slot.Error != null ? Theme.Bad : Theme.Dim;
-                ImGui.PushStyleColor(ImGuiCol.Button, Theme.WithAlpha(dot, 0.12f));
-                ImGui.PushStyleColor(ImGuiCol.ButtonHovered, Theme.WithAlpha(dot, 0.20f));
-                ImGui.PushStyleColor(ImGuiCol.ButtonActive, Theme.WithAlpha(dot, 0.28f));
-                string chip = $"{(slot.Connected ? Icons.CheckCircle : slot.Error != null ? Icons.Error : Icons.Chip)}  {slot.Name}" + (slot.IsPrimary ? "  (main)" : "");
-                ImGui.Button(chip);
-                ImGui.PopStyleColor(3);
-                string description;
-                using (Tr.Use(slot.Container))
+                ImGui.PushID(s.Path);
+                if (Widgets.ColoredButton($"{Icons.Add}  Add {s.EcuName}", Theme.Accent, new Vector2(Widgets.S(170), 0), !App.Busy))
                 {
-                    description = Tr.Ctf(slot.Ecu.EcuDescription_CTF, Tr.Kind.Sentence).Split('\n')[0].Trim();
+                    App.AddExtra(s.Path);
                 }
-                Widgets.Tooltip($"{description}\n{slot.Path}\n\n" + (slot.Connected ? "Connected" : slot.Error != null ? $"Couldn't connect: {slot.Error}" : "Not connected")
-                    + (slot.IsPrimary ? "\n\nThe main CBF is also used by the Commands and Memory tabs." : ""));
-                if (!slot.IsPrimary)
-                {
-                    ImGui.SameLine(0, Widgets.S(2));
-                    if (ImGui.SmallButton(Icons.Close))
-                    {
-                        App.RemoveExtraCbf(slot);
-                        ImGui.PopID();
-                        break;
-                    }
-                    Widgets.Tooltip($"Stop reading {slot.Name}");
-                }
+                Widgets.Tooltip($"{s.EnglishDescription}\n{s.Path}");
                 ImGui.SameLine();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(string.Join(", ", All.Where(v => s.Provides.Contains(v.Id) && missingIds.Contains(v.Id)).Select(v => v.Label)));
+                if (inCar.Contains(s.EcuName))
+                {
+                    ImGui.SameLine();
+                    ImGui.TextDisabled("in this car");
+                }
                 ImGui.PopID();
             }
-            if (Widgets.ColoredButton($"{Icons.Add}  Add another CBF...", Theme.Accent))
+            var covered = new HashSet<string>(suggestions.SelectMany(s => s.Provides));
+            var rest = missing.Where(v => !covered.Contains(v.Id)).ToList();
+            if (rest.Count > 0)
             {
-                App.OpenExtraCbfDialog();
-            }
-            Widgets.Tooltip("Load another control unit's CBF (e.g. the transmission) so its readings show up here too. They are read over the same adapter connection.");
-
-            foreach (var slot in Slots.Where(s => s.Error != null))
-            {
-                Widgets.Colored(Theme.Warn, $"{Icons.Warning}  {slot.Name}: couldn't connect ({slot.Error}). ECUs on a different bus speed than the main one can't be read at the same time.");
-            }
-
-            if (missing.Count == 0)
-            {
-                Widgets.Colored(Theme.Good, $"{Icons.Check}  Everything on the checklist is covered.");
-            }
-            else
-            {
-                ImGui.Spacing();
-                if (suggestions.Count > 0)
+                Widgets.Dim("Needs another control unit's CBF: " + string.Join("; ", rest.GroupBy(v => v.Home).OrderBy(g => g.Key).Select(g => $"{string.Join(", ", g.Select(v => v.Label))} ({HomeLabel(g.Key)})")));
+                if (ImGui.Button($"{Icons.Add}  Add another CBF file..."))
                 {
-                    ImGui.TextDisabled("Found in your CBF folders - add these to fill the gaps:");
-                    foreach (var s in suggestions.Take(6))
-                    {
-                        ImGui.PushID(s.Path);
-                        if (Widgets.PrimaryButton($"{Icons.Add}  Add", Theme.Accent))
-                        {
-                            App.AddExtraCbf(s.Path);
-                        }
-                        ImGui.SameLine();
-                        Fonts.Push(Fonts.Semibold);
-                        ImGui.TextUnformatted(System.IO.Path.GetFileName(s.Path));
-                        Fonts.Pop();
-                        Widgets.Tooltip($"{s.EcuName} - {s.Description}\n{s.Path}");
-                        ImGui.SameLine();
-                        var adds = All.Where(v => s.Provides.Contains(v.Id) && missingIds.Contains(v.Id)).Select(v => v.Label);
-                        ImGui.TextDisabled($"{s.EcuName}  -  adds {string.Join(", ", adds)}");
-                        ImGui.PopID();
-                    }
-                }
-                var coveredBySuggestion = new HashSet<string>(suggestions.SelectMany(s => s.Provides));
-                var stillMissing = missing.Where(v => !coveredBySuggestion.Contains(v.Id)).ToList();
-                if (stillMissing.Count > 0)
-                {
-                    ImGui.Spacing();
-                    ImGui.TextDisabled(suggestions.Count > 0 ? "Still missing after that - you need these CBF files:" : "To get the rest, add the CBF for:");
-                    // group by the ECU they usually come from, so it reads as a shopping list
-                    foreach (var group in stillMissing.GroupBy(v => v.Home).OrderBy(g => g.Key))
-                    {
-                        ImGui.PushStyleColor(ImGuiCol.Text, Theme.Accent);
-                        ImGui.TextUnformatted(Icons.Chip);
-                        ImGui.PopStyleColor();
-                        ImGui.SameLine();
-                        ImGui.TextUnformatted(HomeLabel(group.Key));
-                        Widgets.Tooltip(string.Join("\n", group.Select(v => $"{v.Label}: usually in {v.Usually}")));
-                        ImGui.SameLine();
-                        ImGui.TextDisabled($"-  {string.Join(", ", group.Select(v => v.Label))}");
-                    }
-                }
-                if (ScanPending > 0)
-                {
-                    Widgets.StatusDot(Theme.Accent, pulse: true);
-                    ImGui.TextDisabled($"Checking {ScanPending} other CBF file{(ScanPending == 1 ? "" : "s")} in your folders...");
+                    App.AddExtraDialog();
                 }
             }
-
+            if (CbfLibrary.Pending > 0)
+            {
+                Widgets.StatusDot(Theme.Accent, pulse: true);
+                ImGui.TextDisabled($"Checking {CbfLibrary.Pending} more CBF files in your folders...");
+            }
             ImGui.EndChild();
             ImGui.PopStyleColor();
         }
 
         void DrawHidden()
         {
-            if (Hidden.Count > 0&& ImGui.CollapsingHeader($"{Icons.Close}  Hidden ({Hidden.Count})"))
+            if (Hidden.Count > 0 && ImGui.CollapsingHeader($"{Icons.Close}  Hidden ({Hidden.Count})"))
             {
                 foreach (var v in Hidden.ToList())
                 {

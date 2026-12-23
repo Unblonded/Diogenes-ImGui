@@ -186,6 +186,20 @@ namespace Caesar
             }
         }
 
+        // Whether a number can be negative is marked in the CBF. It doesn't follow from the width: a 3 byte distance
+        // can be signed ("PRES_Strecke_1km_3Byte_signed"), and most 2 byte values aren't
+        public bool IsSigned() 
+        {
+            return (SignBit == 1) || (SignBit == 2);
+        }
+
+        public long ToNumber(BitArray value) 
+        {
+            long number = BitArrayExtension.PromoteToUInt32(value, true);
+            bool negative = IsSigned() && (value.Length > 1) && (((number >> (value.Length - 1)) & 1) == 1);
+            return negative ? number - (1L << value.Length) : number;
+        }
+
         public string Interpret(BitArray valueToInterpret) 
         {
             string response = "";
@@ -219,12 +233,12 @@ namespace Caesar
                     }
                 case PresentationTypes.PresUInt:
                     {
-                        response += BitArrayExtension.PromoteToUInt32(valueToInterpret, true).ToString();
+                        response += ToNumber(valueToInterpret).ToString();
                         break;
                     }
                 case PresentationTypes.PresScaledDecimal: 
                     {
-                        decimal inputAsDecimal = BitArrayExtension.PromoteToInt32(valueToInterpret, true);
+                        decimal inputAsDecimal = ToNumber(valueToInterpret);
                         var scale = Scales[0];
                         // apply scale transform on raw number
                         decimal scaledValue = inputAsDecimal;
@@ -245,7 +259,7 @@ namespace Caesar
                 case PresentationTypes.PresScaledEnum:
                     {
                         bool scaleFound = false;
-                        decimal inputAsDecimal = BitArrayExtension.PromoteToInt32(valueToInterpret, true);
+                        decimal inputAsDecimal = ToNumber(valueToInterpret);
 
                         // search through all scales in presentation
                         foreach (var scale in Scales)

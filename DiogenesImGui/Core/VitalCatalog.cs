@@ -175,7 +175,7 @@ namespace Diogenes
             {
                 Id = "vin", Home = EcuHome.Any, Label = "VIN", Unit = UnitKind.Any, Info = true, Usually = "most ECUs",
                 Patterns = new[] { W("fahrzeugidentifizierungsnummer"), W("fahrzeugidentnummer"), W("fahrgestellnummer"), W("vehicle identification"), W(" vin ") },
-                Exclude = new[] { "original", "schreib", "write", "fingerprint" },
+                Exclude = new[] { "original", "schreib", "write", "fingerprint", "counter", "odometer" },
             },
             new Vital
             {
@@ -211,8 +211,10 @@ namespace Diogenes
 
         // Text ids are resolved with whatever CBF Tr is set to, so call this inside Tr.Use(slot.Container).
         // translate: false skips translation, for quickly checking what a CBF could provide.
-        public static List<Source> FindReadableValues(ECU ecu, IEnumerable<DiagService> services, EcuSlot slot = null, bool translate = true)
+        // text: where to look text ids up instead, which also makes it safe to call from a background thread.
+        public static List<Source> FindReadableValues(ECU ecu, IEnumerable<DiagService> services, EcuSlot slot = null, bool translate = true, Func<int, string> text = null)
         {
+            text ??= Tr.Original;
             var result = new List<Source>();
             var seen = new HashSet<string>();
             foreach (var ds in services)
@@ -230,7 +232,7 @@ namespace Diogenes
                 {
                     continue;
                 }
-                string serviceOriginal = Tr.Original(ds.Name_CTF) ?? "";
+                string serviceOriginal = text(ds.Name_CTF) ?? "";
                 foreach (var prepSet in ds.OutputPreparations)
                 {
                     foreach (var prep in prepSet)
@@ -245,10 +247,10 @@ namespace Diogenes
                         {
                             continue;
                         }
-                        string presOriginal = Tr.Original(pres.Description_CTF) ?? "";
+                        string presOriginal = text(pres.Description_CTF) ?? "";
                         source.PresOriginal = presOriginal;
                         source.Original = presOriginal.Length > 0 ? presOriginal : (serviceOriginal.Length > 0 ? serviceOriginal : prep.Qualifier);
-                        source.UnitText = (Tr.Original(pres.DisplayedUnit_CTF) ?? "").Trim();
+                        source.UnitText = (text(pres.DisplayedUnit_CTF) ?? "").Trim();
                         source.Unit = ClassifyUnit(source.UnitText);
                         if (translate)
                         {
@@ -269,6 +271,13 @@ namespace Diogenes
                 }
             }
             return result;
+        }
+
+        // ids of the vitals an ECU can report. Safe on a background thread
+        public static List<string> WhatCbfProvides(ECU ecu, Func<int, string> text)
+        {
+            var sources = FindReadableValues(ecu, ecu.GlobalDiagServices, null, translate: false, text);
+            return All.Where(v => !v.Info && Match(v, sources).Count > 0).Select(v => v.Id).ToList();
         }
 
         // lower case, umlauts spelled out, separators as spaces, so "Kühlmittel-Temp." and "Kuehlmittel_Temp" look the same
@@ -442,13 +451,13 @@ namespace Diogenes
                         {
                             // same formula as DiagPresentation.Interpret
                             var scale = pres.Scales[0];
-                            double raw = BitArrayExtension.PromoteToInt32(sliced, bigEndian: true);
+                            double raw = pres.ToNumber(sliced);
                             return new Reading { Number = raw * scale.MultiplyFactor + scale.AddConstOffset };
                         }
                     case DiagPresentation.PresentationTypes.PresScaledEnum:
                         {
                             // same scale search as DiagPresentation.Interpret, but keeps the number
-                            decimal raw = BitArrayExtension.PromoteToInt32(sliced, bigEndian: true);
+                            decimal raw = pres.ToNumber(sliced);
                             foreach (var scale in pres.Scales)
                             {
                                 decimal scaled = scale.MultiplyFactor != 0 ? raw * (decimal)scale.MultiplyFactor + (decimal)scale.AddConstOffset : raw;
@@ -464,7 +473,7 @@ namespace Diogenes
                     case DiagPresentation.PresentationTypes.PresInt:
                         return new Reading { Number = BitArrayExtension.PromoteToInt32(sliced, bigEndian: true) };
                     case DiagPresentation.PresentationTypes.PresUInt:
-                        return new Reading { Number = BitArrayExtension.PromoteToUInt32(sliced, bigEndian: true) };
+                        return new Reading { Number = pres.ToNumber(sliced) };
                     case DiagPresentation.PresentationTypes.PresIEEEFloat:
                         return new Reading { Number = BitArrayExtension.ToFloat(sliced, true) };
                     case DiagPresentation.PresentationTypes.PresString:

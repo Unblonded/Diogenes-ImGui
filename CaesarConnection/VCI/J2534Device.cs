@@ -78,11 +78,39 @@ namespace CaesarConnection.VCI
         public override void ReleaseChannel(BaseChannel channel, ParameterSet cp = null)
         {
             // keep a shared channel open while other ECUs still use it
-            if (channel is J2534Channel j2534 && cp != null && j2534.RemoveEcu(cp))
+            if (channel is J2534Channel j2534 && cp != null && j2534.RemoveEcu(cp, KeepBusOpen))
             {
                 return;
             }
             base.ReleaseChannel(channel, cp);
+        }
+
+        bool keepBusOpen = false;
+        public override bool KeepBusOpen
+        {
+            get => keepBusOpen;
+            set
+            {
+                keepBusOpen = value;
+                if (value)
+                {
+                    return;
+                }
+                // close what was only kept open for the next ECU
+                foreach (var idle in Channels.OfType<J2534Channel>().Where(x => x.EcuCount == 0).ToList())
+                {
+                    base.ReleaseChannel(idle);
+                }
+            }
+        }
+
+        public override CanBus OpenCanBus(int baudrate)
+        {
+            if (Channels.Count > 0)
+            {
+                throw new Exception("Disconnect from the control units first, the adapter can only do one or the other");
+            }
+            return new J2534CanBus(PhysicalDevice, baudrate);
         }
 
         public override void Dispose()

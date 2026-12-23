@@ -49,9 +49,6 @@ namespace Diogenes.UI
 
         public void Draw()
         {
-            ImGui.TextWrapped("Read or write a range of the ECU's memory directly. Most ECUs must be unlocked (security access) first. Writing the wrong bytes can break the ECU.");
-            ImGui.Spacing();
-
             ImGui.SetNextItemWidth(Widgets.S(160));
             ImGui.InputText("Start address (hex)", ref StartText, 16, ImGuiInputTextFlags.CharsHexadecimal);
             ImGui.SameLine();
@@ -71,12 +68,12 @@ namespace Diogenes.UI
                 App.ConfirmDangerous("Write memory?", $"This writes {Buffer.Length} bytes to the ECU at 0x{BufferAddress:X8}. Only changed {ChunkSize}-byte chunks are sent if the data was read from the ECU first.\n\nA wrong write can make the ECU stop working.", StartWrite);
             }
             if (!canTransfer) Widgets.Tooltip(reason);
-            ImGui.SameLine();
+            Widgets.SameLineFor("Save to file...");
             if (Widgets.Button("Save to file...", Buffer.Length > 0 && !App.Busy))
             {
                 SaveToFile();
             }
-            ImGui.SameLine();
+            Widgets.SameLineFor("Load from file...");
             if (Widgets.Button("Load from file...", !App.Busy))
             {
                 LoadFromFile();
@@ -102,7 +99,7 @@ namespace Diogenes.UI
                 WriteCommand = Math.Clamp(WriteCommand, 0, 255);
                 ImGui.SameLine();
                 ImGui.TextDisabled($"0x{WriteCommand:X2}");
-                ImGui.Checkbox("Send address/length format byte (ALFID)", ref UseAlfid);
+                Widgets.Checkbox("Send address/length format byte (ALFID)", ref UseAlfid);
                 Widgets.Help("Normally on for UDS ECUs, off for older KW2C3PE ECUs (e.g. KI211).");
                 ImGui.TextDisabled($"Example read request: {PreviewRequest()}");
                 ImGui.Unindent();

@@ -16,6 +16,7 @@ namespace CaesarConnection.VCI.Channel
         SAE.J2534.Channel PhysicalChannel;
         ParameterSet ComParams;
         CancellationTokenSource MessageLoopCancellationToken = new CancellationTokenSource();
+        Task MessageLoopTask;
         bool disposed = false;
 
         // one flow control filter per ECU using this channel: response id -> J2534 filter id
@@ -43,23 +44,36 @@ namespace CaesarConnection.VCI.Channel
 
             PhysicalChannel.ClearRxBuffer();
             PhysicalChannel.ClearTxBuffer();
-            Task.Run(MessageLoop);
+            // reading locks the adapter, so a long wait here would hold up every request
+            PhysicalChannel.DefaultRxTimeout = 5;
+            MessageLoopTask = Task.Run(MessageLoop);
         }
 
         private void MessageLoop() 
         {
-            try
+            bool reported = false;
+            while (!MessageLoopCancellationToken.IsCancellationRequested) 
             {
-                while (!MessageLoopCancellationToken.IsCancellationRequested) 
+                bool received = false;
+                try
                 {
-                    Receive();
-                    // j2534-specific poll interval, should be fairly quick if the mailbox is empty
-                    Task.Delay(10, MessageLoopCancellationToken.Token).Wait(-1); 
+                    received = Receive();
+                    reported = false;
                 }
-            }
-            catch (OperationCanceledException) 
-            {
-                return;
+                catch (Exception ex)
+                {
+                    // e.g. the cable was unplugged. Say so once instead of silently never answering again
+                    if (!reported && !MessageLoopCancellationToken.IsCancellationRequested)
+                    {
+                        reported = true;
+                        Console.WriteLine($"The adapter stopped answering: {ex.Message}");
+                    }
+                }
+                // j2534-specific poll interval, should be fairly quick if the mailbox is empty
+                if (!received)
+                {
+                    MessageLoopCancellationToken.Token.WaitHandle.WaitOne(reported ? 500 : 5);
+                }
             }
         }
 
@@ -92,13 +106,25 @@ namespace CaesarConnection.VCI.Channel
             Console.WriteLine($"Configured filter, Pattern {BitConverter.ToString(respIdBytes)},  FlowControl {BitConverter.ToString(reqIdBytes)}");
         }
 
-        // stops listening to an ECU; returns true while other ECUs still use the channel
-        public bool RemoveEcu(ParameterSet ecuParams)
+        public int EcuCount
+        {
+            get
+            {
+                lock (FilterLock)
+                {
+                    return EcuFilters.Count;
+                }
+            }
+        }
+
+        // stops listening to an ECU; returns true when the channel should stay open, because other ECUs
+        // still use it or the next one is about to (keepOpen)
+        public bool RemoveEcu(ParameterSet ecuParams, bool keepOpen = false)
         {
             int responseId = (int)ecuParams.GetParameter(CP.CanRespUSDTId);
             lock (FilterLock)
             {
-                if (EcuFilters.Count > 1 && EcuFilters.TryGetValue(responseId, out int filterId))
+                if ((EcuFilters.Count > 1 || keepOpen) && EcuFilters.TryGetValue(responseId, out int filterId))
                 {
                     try
                     {
@@ -150,11 +176,21 @@ namespace CaesarConnection.VCI.Channel
         {
             if (disposed) { return; }
             Console.WriteLine($"Closing J2534Channel");
-            MessageLoopCancellationToken.Cancel();
-            PhysicalChannel.ClearMsgFilters();
-            PhysicalChannel.Dispose();
-            PhysicalChannel = null;
             disposed = true;
+            MessageLoopCancellationToken.Cancel();
+            // the loop still uses the channel. Not waited for when the loop itself is what's closing it
+            if (MessageLoopTask != null && Task.CurrentId != MessageLoopTask.Id)
+            {
+                MessageLoopTask.Wait(1000);
+            }
+            try
+            {
+                PhysicalChannel.ClearMsgFilters();
+            }
+            finally
+            {
+                PhysicalChannel.Dispose();
+            }
         }
 
         public override void Send(Envelope e)
@@ -185,15 +221,16 @@ namespace CaesarConnection.VCI.Channel
             LogMessageTransmit(e.Request);
         }
 
-        public void Receive() 
+        // true when a message arrived
+        public bool Receive() 
         {
             GetMessageResults result = PhysicalChannel.GetMessage();
 
             // Console.WriteLine($"rx result = {result.Result} count {result.Messages.Length}");
             // no data available
-            if (result.Result == ResultCode.BUFFER_EMPTY) 
+            if (result.Result == ResultCode.BUFFER_EMPTY || result.Messages.Length == 0) 
             {
-                return;
+                return false;
             }
 
             foreach (var message in result.Messages)
@@ -232,6 +269,7 @@ namespace CaesarConnection.VCI.Channel
                 RaiseReceiveEvent(env);
 
             }
+            return true;
         }
 
         public override void ReloadIsoTpTimings()

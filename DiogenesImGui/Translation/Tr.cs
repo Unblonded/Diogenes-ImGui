@@ -18,67 +18,76 @@ namespace Diogenes.Translation
             Sentence,   // "Timer not yet elapsed"
         }
 
-        static List<string> GermanTable = null;
-        static List<string> EnglishTable = null;
+        // the text tables of one CBF
+        sealed class Tables
+        {
+            public List<string> German, English;
+            public string EnglishName;
+            // the built-in definitions are written in English, the dictionary would only garble them
+            public bool AlreadyEnglish;
+        }
 
-        public static string EnglishTableName { get; private set; } = null;
-        public static bool HasOfficialEnglish => EnglishTable != null;
+        static Tables Main = new Tables();              // of the open control unit
+        [ThreadStatic] static Tables Borrowed;          // of the CBF in Use on this thread
+        static Tables Now => Borrowed ?? Main;
+
+        public static string EnglishTableName => Now.EnglishName;
+        public static bool HasOfficialEnglish => Now.English != null;
 
         static bool Enabled => AppSettings.Current.TranslateToEnglish;
 
         public static void SetContainer(CaesarContainer container)
         {
-            LoadTables(container, log: true);
+            Main = LoadTables(container, log: true);
         }
 
-        // Text ids only mean something inside their own CBF. While the returned object is alive, lookups
-        // use this container's tables, for ECUs loaded next to the main one. Main thread only.
+        // Text ids only mean something inside their own CBF. While the returned object is alive, lookups on
+        // this thread use this container's tables, for ECUs loaded next to the main one.
         public static IDisposable Use(CaesarContainer container)
         {
-            var saved = new SavedTables { German = GermanTable, English = EnglishTable, EnglishName = EnglishTableName };
-            LoadTables(container, log: false);
+            var saved = new SavedTables { Before = Borrowed };
+            Borrowed = LoadTables(container, log: false);
             return saved;
         }
 
         sealed class SavedTables : IDisposable
         {
-            public List<string> German, English;
-            public string EnglishName;
+            public Tables Before;
 
             public void Dispose()
             {
-                GermanTable = German;
-                EnglishTable = English;
-                EnglishTableName = EnglishName;
+                Borrowed = Before;
             }
         }
 
-        static void LoadTables(CaesarContainer container, bool log)
+        static Tables LoadTables(CaesarContainer container, bool log)
         {
-            GermanTable = null;
-            EnglishTable = null;
-            EnglishTableName = null;
-
+            var tables = new Tables();
             var languages = container?.CaesarCTFHeader?.CtfLanguages;
             if (languages is null || languages.Count == 0)
             {
-                return;
+                return tables;
             }
-            GermanTable = languages[0].StringEntries;
+            tables.German = languages[0].StringEntries;
+            if (languages[0].Qualifier == "English")
+            {
+                tables.AlreadyEnglish = true;
+                return tables;
+            }
 
             foreach (var language in languages.Skip(1))
             {
                 string q = (language.Qualifier ?? "").Trim().ToLowerInvariant();
                 bool looksEnglish = q.StartsWith("en") || q == "e" || q == "gb" || q == "us" || q.Contains("engl");
-                if (looksEnglish && TableDiffers(GermanTable, language.StringEntries))
+                if (looksEnglish && TableDiffers(tables.German, language.StringEntries))
                 {
-                    EnglishTable = language.StringEntries;
-                    EnglishTableName = language.Qualifier;
+                    tables.English = language.StringEntries;
+                    tables.EnglishName = language.Qualifier;
                     if (log)
                     {
                         Console.WriteLine($"This CBF contains an English text table ({language.Qualifier}), using it for translations");
                     }
-                    return;
+                    return tables;
                 }
             }
             if (log)
@@ -86,16 +95,14 @@ namespace Diogenes.Translation
                 string available = string.Join(", ", languages.Select(x => x.Qualifier));
                 Console.WriteLine($"CBF text languages: {available}. Translating German text automatically.");
             }
+            return tables;
         }
 
         // English text straight from the CBF's own English table, or null when it has none for this id
         public static string OfficialEnglish(int ctfId)
         {
-            if (Enabled && EnglishTable != null && ctfId >= 0 && ctfId < EnglishTable.Count && !string.IsNullOrWhiteSpace(EnglishTable[ctfId]))
-            {
-                return EnglishTable[ctfId];
-            }
-            return null;
+            var english = Now.English;
+            return Enabled && english != null && ctfId >= 0 && ctfId < english.Count && !string.IsNullOrWhiteSpace(english[ctfId]) ? english[ctfId] : null;
         }
 
         // guards against a table that was read from the same offset as the German one
@@ -125,22 +132,21 @@ namespace Diogenes.Translation
         // original (German) text for a CTF string id
         public static string Original(int ctfId)
         {
-            if (GermanTable is null || ctfId < 0 || ctfId >= GermanTable.Count)
-            {
-                return "";
-            }
-            return GermanTable[ctfId] ?? "";
+            var german = Now.German;
+            return german is null || ctfId < 0 || ctfId >= german.Count ? "" : german[ctfId] ?? "";
         }
 
         // display text for a CTF string id
         public static string Ctf(int ctfId, Kind kind = Kind.Sentence)
         {
-            if (Enabled && EnglishTable != null && ctfId >= 0 && ctfId < EnglishTable.Count && !string.IsNullOrWhiteSpace(EnglishTable[ctfId]))
-            {
-                return EnglishTable[ctfId];
-            }
-            return Text(Original(ctfId), kind);
+            return OfficialEnglish(ctfId) ?? (Now.AlreadyEnglish ? Original(ctfId) : Text(Original(ctfId), kind));
         }
+
+        // on their own these are states of a switch or flap, within a sentence they mean something else
+        static readonly Dictionary<string, string> OneWordStates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "auf", "Open" }, { "zu", "Closed" }, { "ein", "On" }, { "an", "On" }, { "aus", "Off" }, { "vor", "Forward" }, { "zurück", "Back" }, { "ab", "Down" },
+        };
 
         // display text for any German string (enum names, interpreted values, script messages...)
         public static string Text(string german, Kind kind = Kind.Sentence)
@@ -148,6 +154,10 @@ namespace Diogenes.Translation
             if (!Enabled || string.IsNullOrWhiteSpace(german))
             {
                 return german ?? "";
+            }
+            if (OneWordStates.TryGetValue(german.Trim(), out string state))
+            {
+                return state;
             }
 
             if (AppSettings.Current.UseOnlineTranslation && GermanText.LooksGerman(german))

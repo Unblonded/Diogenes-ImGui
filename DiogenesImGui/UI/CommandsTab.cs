@@ -58,6 +58,7 @@ namespace Diogenes.UI
         string ResultStatus = null;
         Vector4 ResultColor;
         string ResultRaw = null;
+        bool ScrollToSelected = false;
 
         public CommandsTab(App app)
         {
@@ -79,6 +80,26 @@ namespace Diogenes.UI
             Category.Routine or Category.Security or Category.Script => Theme.Warn,
             _ => Theme.Dim,
         };
+
+        // for the search box: commands matching all words, each with an action that opens it on this page
+        public List<(string name, string detail, Action show)> Find(string[] terms, int limit)
+        {
+            if (RowsDirty)
+            {
+                RebuildRows();
+            }
+            return AllRows.Where(r => terms.All(t => r.SearchText.Contains(t))).Take(limit).Select(r => (r.Name, Label(r.Category), (Action)(() => Show(r)))).ToList();
+        }
+
+        void Show(ServiceRow row)
+        {
+            Search = "";
+            CategoryFilter = -1;
+            SafeOnly = false;
+            FilterDirty = true;
+            ScrollToSelected = true;
+            Select(row);
+        }
 
         // ------------------------------------------------------------ list building
 
@@ -223,7 +244,7 @@ namespace Diogenes.UI
                 ImGui.EndCombo();
             }
             ImGui.SameLine();
-            if (ImGui.Checkbox("Read-only", ref SafeOnly))
+            if (Widgets.Checkbox("Read-only", ref SafeOnly))
             {
                 FilterDirty = true;
             }
@@ -231,7 +252,7 @@ namespace Diogenes.UI
 
             if (Ctx.PrimaryVariant != null)
             {
-                if (ImGui.Checkbox("Only commands for this ECU version", ref VariantOnly))
+                if (Widgets.Checkbox("Only commands for this ECU version", ref VariantOnly))
                 {
                     RowsDirty = true;
                 }
@@ -242,6 +263,12 @@ namespace Diogenes.UI
             ImGui.Separator();
 
             ImGui.BeginChild("rows");
+            if (ScrollToSelected)
+            {
+                ScrollToSelected = false;
+                float rowHeight = ImGui.GetTextLineHeightWithSpacing();
+                ImGui.SetScrollY(Math.Max(0, VisibleRows.IndexOf(Selected) * rowHeight - ImGui.GetWindowHeight() * 0.4f));
+            }
             unsafe
             {
                 var clipper = new ImGuiListClipperPtr(ImGuiNative.ImGuiListClipper_ImGuiListClipper());
@@ -327,8 +354,13 @@ namespace Diogenes.UI
             DrawInputs();
 
             ImGui.Spacing();
-            bool canRun = App.Connected && !App.Busy;
-            string why = !App.Connected ? "Connect to the car first (step 3 at the top)" : "Another operation is still running";
+            bool destructive = IsDestructive(ds);
+            if (destructive)
+            {
+                Widgets.Colored(Theme.Bad, $"{Icons.Warning}  This can make the control unit unusable, and it may not be possible to undo it.");
+            }
+            bool canRun = App.Connected && !App.Busy && (!destructive || Settings.AdvancedMode);
+            string why = destructive && !Settings.AdvancedMode ? "Only available in advanced mode (Settings)" : !App.Connected ? "Connect to the car first" : "Another operation is still running";
             if (Widgets.ColoredButton("Run", IsSafe(Selected.Category) ? Theme.Good : Theme.Warn, new Vector2(Widgets.S(160), Widgets.S(40)), canRun))
             {
                 RunSelected();
@@ -488,28 +520,32 @@ namespace Diogenes.UI
                     });
                     break;
                 case DiagPresentation.PresentationTypes.PresUInt:
-                    TextEditor(index, prep, bits, BitArrayExtension.PromoteToUInt32(bits, bigEndian: true).ToString(), unit, text =>
+                    TextEditor(index, prep, bits, pres.ToNumber(bits).ToString(), unit, text =>
                     {
-                        if (uint.TryParse(text, out uint v))
+                        if (long.TryParse(text, out long v) && Fits(pres, bits, v))
                         {
-                            BitArrayExtension.CopyBitsClamped(bits, BitArrayExtension.ToBitArray(v, bigEndian: true, bitArraySize: bits.Length));
+                            BitArrayExtension.CopyBitsClamped(bits, BitArrayExtension.ToBitArray(unchecked((int)v), bigEndian: true, bitArraySize: bits.Length));
                             return true;
                         }
                         return false;
                     });
                     break;
-                case DiagPresentation.PresentationTypes.PresScaledDecimal when pres.Scales.Count == 1:
+                case DiagPresentation.PresentationTypes.PresScaledDecimal when pres.Scales.Count == 1 && pres.Scales[0].MultiplyFactor != 0:
                     {
-                        // same formula as DiagPresentation.Interpret: shown = raw * factor + offset
+                        // the other way round than for values that are read: sent = shown * factor + offset
+                        // ("0.1 km" is 0.1 when it is read and 10 when it is written)
                         var scale = pres.Scales[0];
-                        decimal raw = BitArrayExtension.PromoteToInt32(bits, bigEndian: true);
-                        decimal shownValue = raw * (decimal)scale.MultiplyFactor + (decimal)scale.AddConstOffset;
+                        decimal shownValue = Math.Round((pres.ToNumber(bits) - (decimal)scale.AddConstOffset) / (decimal)scale.MultiplyFactor, 4);
                         TextEditor(index, prep, bits, shownValue.ToString(CultureInfo.InvariantCulture), unit, text =>
                         {
-                            if (scale.MultiplyFactor != 0 && decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal v))
+                            if (decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal v) && Math.Abs(v) < 1e12m)
                             {
-                                int newRaw = (int)Math.Round((v - (decimal)scale.AddConstOffset) / (decimal)scale.MultiplyFactor);
-                                BitArrayExtension.CopyBitsClamped(bits, BitArrayExtension.ToBitArray(newRaw, bigEndian: true, bitArraySize: bits.Length));
+                                decimal newRaw = Math.Round(v * (decimal)scale.MultiplyFactor + (decimal)scale.AddConstOffset);
+                                if (!Fits(pres, bits, newRaw))
+                                {
+                                    return false;
+                                }
+                                BitArrayExtension.CopyBitsClamped(bits, BitArrayExtension.ToBitArray(unchecked((int)(long)newRaw), bigEndian: true, bitArraySize: bits.Length));
                                 return true;
                             }
                             return false;
@@ -522,6 +558,13 @@ namespace Diogenes.UI
             }
         }
 
+        // too large for its bits would silently become another value
+        static bool Fits(DiagPresentation pres, BitArray bits, decimal raw)
+        {
+            decimal range = 1L << Math.Min(bits.Length, 32);
+            return pres.IsSigned() ? raw >= -range / 2 && raw < range / 2 : raw >= 0 && raw < range;
+        }
+
         void TextEditor(int index, DiagPreparation prep, BitArray bits, string currentText, string hint, Func<string, bool> tryApply)
         {
             if (!EditText.TryGetValue(index, out string text))
@@ -531,7 +574,7 @@ namespace Diogenes.UI
             bool invalid = InvalidInputs.Contains(index);
             if (invalid)
             {
-                ImGui.PushStyleColor(ImGuiCol.FrameBg, new Vector4(0.45f, 0.20f, 0.18f, 1f));
+                ImGui.PushStyleColor(ImGuiCol.FrameBg, Theme.WithAlpha(Theme.Bad, 0.3f));
             }
             if (!string.IsNullOrWhiteSpace(hint))
             {
@@ -582,6 +625,11 @@ namespace Diogenes.UI
                 Execute();
                 return;
             }
+            if (IsDestructive(Selected.Service))
+            {
+                App.ConfirmTypedWord($"Run \"{Selected.Name}\"?", $"{Selected.Service.Qualifier} wipes or locks something in {App.PrimarySlot.Name} that a normal repair never touches. The control unit may have to be replaced afterwards.", App.PrimarySlot.Name, Execute);
+                return;
+            }
             App.ConfirmDangerous($"Run \"{Selected.Name}\"?",
                 $"{Label(Selected.Category)}: {Explanation(Selected.Category)}\n\nOnly continue if you know what this command does to your car.",
                 Execute);
@@ -628,7 +676,7 @@ namespace Diogenes.UI
             if (response.Length == 0)
             {
                 ResultStatus = runner.Service.DiagServiceCode.Count > 0
-                    ? "Script finished (see Messages below for details)."
+                    ? "Script finished, see Messages at the bottom for details."
                     : "No answer from the ECU.";
                 ResultColor = runner.Service.DiagServiceCode.Count > 0 ? Theme.Good : Theme.Warn;
                 return;

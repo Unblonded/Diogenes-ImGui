@@ -76,6 +76,18 @@ namespace Diogenes.UI
             return files.Count > 0 ? files[0] : null;
         }
 
+        public static string PickFolder(string title)
+        {
+            if (OperatingSystem.IsMacOS())
+            {
+                string picked = RunAppleScript($"POSIX path of (choose folder with prompt {Quote(title)})")?.Trim();
+                return string.IsNullOrEmpty(picked) ? null : picked.TrimEnd('/');
+            }
+            // the old Windows dialogs can't pick folders, any file in it will do
+            string file = OpenFile($"{title} (pick any file in it)", "CBF files (*.cbf)|*.cbf|All files (*.*)|*.*");
+            return file is null ? null : System.IO.Path.GetDirectoryName(file);
+        }
+
         static List<string> Show(string title, string filter, string defaultName, bool save, bool multi)
         {
             if (OperatingSystem.IsMacOS())

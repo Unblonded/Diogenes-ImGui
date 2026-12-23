@@ -79,7 +79,6 @@ namespace Diogenes.UI
                 Rebuild();
             }
 
-            ImGui.TextWrapped("All fault codes this ECU can report, with their meaning. Use this to look up a code (e.g. from another scan tool). This list comes from the CBF file and does not read the car.");
             ImGui.SetNextItemWidth(Widgets.S(420));
             if (ImGui.InputTextWithHint("##dtcsearch", "Search code or description...", ref Search, 128))
             {

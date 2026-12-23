@@ -59,6 +59,11 @@ namespace Diogenes
 
         public bool TryLoadCBF(string fileName)
         {
+            if (BuiltInEcus.IsBuiltIn(fileName))
+            {
+                PrimaryContainer = BuiltInEcus.Create(fileName);
+                return true;
+            }
             byte[] fileBytes = File.ReadAllBytes(fileName);
             if (CaesarContainer.VerifyChecksum(fileBytes, out uint checksum))
             {

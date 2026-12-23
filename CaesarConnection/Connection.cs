@@ -25,9 +25,23 @@ namespace CaesarConnection
             return connection;
         }
 
-        public BaseProtocol OpenChannel(string physicalProtocol, string diagnosticProtocol, Dictionary<string, int> cpDictionary, System.IO.TextWriter traceWriter)
+        public BaseProtocol OpenChannel(string physicalProtocol, string diagnosticProtocol, Dictionary<string, int> cpDictionary, System.IO.TextWriter traceWriter, bool passive = false)
         {
-            return BaseProtocol.Create(physicalProtocol, diagnosticProtocol, Device, cpDictionary, traceWriter);
+            return BaseProtocol.Create(physicalProtocol, diagnosticProtocol, Device, cpDictionary, traceWriter, passive);
+        }
+
+        // raw CAN frames, for finding out which control units answer. Close every ECU channel first,
+        // J2534 adapters can't run raw CAN next to ISO-TP on the same bus
+        public CanBus OpenCanBus(int baudrate)
+        {
+            return Device.OpenCanBus(baudrate);
+        }
+
+        // keeps the bus open between ECUs while many of them are visited one after another
+        public bool KeepBusOpen
+        {
+            get => Device.KeepBusOpen;
+            set => Device.KeepBusOpen = value;
         }
 
         public void Dispose() 

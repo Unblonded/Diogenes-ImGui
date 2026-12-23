@@ -14,7 +14,10 @@ namespace CaesarConnection.Protocol
 {
     public class UDS : BaseProtocol
     {
-        List<Envelope> MessagesWaitingForResponse = new List<Envelope>(); // FIXME: this needs to be locked during dispatch/cleanup
+        // used by the sending threads and the adapter's receive thread, lock it before touching it
+        readonly List<Envelope> MessagesWaitingForResponse = new List<Envelope>();
+        // passive connections switch to a diagnostic session once, the first time the ECU insists on one
+        bool sessionStarted = false;
         System.Timers.Timer TesterPresentTimer = new System.Timers.Timer();
         bool disposed = false;
         private object TxLock = new object(); // locking object for threadsafe transmit
@@ -23,6 +26,10 @@ namespace CaesarConnection.Protocol
         public override void Initialize()
         {
             Channel.ChannelReceivedMessage += Channel_ChannelReceivedMessage;
+            if (Passive)
+            {
+                return;
+            }
             // should initialize be blocking?
             EnterSessionDiagnostic();            
             InitializeTesterPresent();
@@ -221,27 +228,32 @@ namespace CaesarConnection.Protocol
             // search the outbound messages queue, check if any requests match the response id
             Envelope foundMessage = null;
 
-            // fixme: forloop since a foreach gets upset when collection changes (when a message is inserted)
-            foreach (var waitingMessage in MessagesWaitingForResponse)
+            lock (MessagesWaitingForResponse)
             {
-                bool messageRequestLengthValid = waitingMessage.Request.Length > 4;
-                bool currentMessageIdMatchesSourceMessageId = waitingMessage.Request[4] == originalMessageId;
-                bool currentMessageHasNoResponse = waitingMessage.Response.Length == 0;
-                if (messageRequestLengthValid && currentMessageIdMatchesSourceMessageId && currentMessageHasNoResponse)
+                foreach (var waitingMessage in MessagesWaitingForResponse)
                 {
-                    // yay found a matching request
-                    // attach the raw response for consistency
-                    // the request has the canid prefix, so the response should have it too, even if it is useless now
-                    // Console.WriteLine($"found msg to signal");
-                    waitingMessage.Response = env.Response;
-                    foundMessage = waitingMessage;
-                    break;
+                    bool messageRequestLengthValid = waitingMessage.Request.Length > 4;
+                    bool currentMessageIdMatchesSourceMessageId = waitingMessage.Request[4] == originalMessageId;
+                    bool currentMessageHasNoResponse = waitingMessage.Response.Length == 0;
+                    if (messageRequestLengthValid && currentMessageIdMatchesSourceMessageId && currentMessageHasNoResponse)
+                    {
+                        // yay found a matching request
+                        // attach the raw response for consistency
+                        // the request has the canid prefix, so the response should have it too, even if it is useless now
+                        // Console.WriteLine($"found msg to signal");
+                        waitingMessage.Response = env.Response;
+                        foundMessage = waitingMessage;
+                        break;
+                    }
+                }
+                if (foundMessage != null)
+                {
+                    MessagesWaitingForResponse.Remove(foundMessage);
                 }
             }
             // after the search loop, if we found a matching message, signal that it has a response
             if (foundMessage != null)
             {
-                MessagesWaitingForResponse.Remove(foundMessage);
                 foundMessage.ResponseEvent.Set();
             }
             else
@@ -259,7 +271,10 @@ namespace CaesarConnection.Protocol
             UninitializeTesterPresent();
 
             // exit diagnostic session
-            EnterSessionNormal();
+            if (!Passive || sessionStarted)
+            {
+                EnterSessionNormal();
+            }
 
             // stop listening to channel
             Channel.ChannelReceivedMessage -= Channel_ChannelReceivedMessage;
@@ -293,6 +308,17 @@ namespace CaesarConnection.Protocol
             lock (TxLock) 
             {
                 sendSuccess = Send(env);
+
+                // the ECU only answers this inside a diagnostic session, which a passive connection hasn't opened yet
+                if (Passive && !sessionStarted && sendSuccess && NeedsSession(env))
+                {
+                    sessionStarted = true;
+                    if (EnterSessionDiagnostic())
+                    {
+                        InitializeTesterPresent();
+                        sendSuccess = Send(env);
+                    }
+                }
             }
 
             // no response required, no further checks required
@@ -318,6 +344,12 @@ namespace CaesarConnection.Protocol
             }
         }
 
+        bool NeedsSession(Envelope env)
+        {
+            // 7E / 7F: not in the active session. KWP uses 80 for the same thing
+            return IsRawMessageTypeofNRC(env, 0x7E) || IsRawMessageTypeofNRC(env, 0x7F) || IsRawMessageTypeofNRC(env, 0x80);
+        }
+
         public bool Send(Envelope env)
         {
             // sends a raw envelope, handles both RepeatReqCountApp and BusyRepeatRequest, and optionally listens for a response
@@ -339,7 +371,7 @@ namespace CaesarConnection.Protocol
 
                 if (IsRawMessageTypeofNRC(env, UDSNegativeResponse.BusyRepeatRequest))
                 {
-                    Task.Delay(Get7F21Timeout());
+                    Task.Delay(Get7F21Timeout()).Wait();
                     continue;
                 }
                 else 
@@ -354,12 +386,18 @@ namespace CaesarConnection.Protocol
         {
             // sends a single request (does not handle BusyRepeatRequest), optionally listens for a response
             // returns false on transmit error, or when no response was expected but not received
+            // listen before sending, a quick ECU can answer before this thread gets to wait for it
+            if (env.ResponseRequired)
+            {
+                StartWaiting(env);
+            }
             try
             {
                 Channel.Send(env);
             }
             catch 
             {
+                StopWaiting(env);
                 Console.WriteLine($"Warning: Failing on SendSingleRequest while requesting VCI to send");
                 return false;
             }
@@ -373,6 +411,10 @@ namespace CaesarConnection.Protocol
                 // listen loop is run x times to handle potential 7f xx 78; the loop limit is defined by CP.I_ROUTINECOUNTER
                 for (int repeatCount = 0; repeatCount < repeatMax; repeatCount++) 
                 {
+                    if (repeatCount > 0)
+                    {
+                        StartWaiting(env);
+                    }
                     resultSuccess = ListenForResponse(env, waitTime, parentCancellationToken);
 
                     // if listen timed out, log 
@@ -415,31 +457,45 @@ namespace CaesarConnection.Protocol
             }
         }
 
-        public bool ListenForResponse(Envelope env, TimeSpan period, CancellationToken parentCancellationToken)
+        void StartWaiting(Envelope env)
         {
-            // inserts a message envelope into the message waitlist, then wait for it to be either signaled (on successful match) or timed out
+            lock (MessagesWaitingForResponse)
+            {
+                // prepare the waithandle, and clear the envelope's response in case it contains data
+                env.ResponseEvent.Reset();
+                env.Response = Array.Empty<byte>();
+                if (!MessagesWaitingForResponse.Contains(env))
+                {
+                    // add this envelope to the pool of envelopes that are listening for responses
+                    MessagesWaitingForResponse.Add(env);
+                }
+            }
+        }
+
+        void StopWaiting(Envelope env)
+        {
+            lock (MessagesWaitingForResponse)
+            {
+                MessagesWaitingForResponse.Remove(env);
+            }
+        }
+
+        bool ListenForResponse(Envelope env, TimeSpan period, CancellationToken parentCancellationToken)
+        {
+            // waits for an envelope on the waitlist (see StartWaiting) to be either signaled (on successful match) or timed out
 
             CancellationTokenSource p2TimeoutSource = new CancellationTokenSource(period);
             CancellationTokenSource cancelSource = CancellationTokenSource.CreateLinkedTokenSource(p2TimeoutSource.Token, parentCancellationToken);
             CancellationToken cancellationToken = cancelSource.Token;
 
-            // prepare the waithandle
-            env.ResponseEvent.Reset();
-
-            // clear the envelope's response in case it contains data
-            env.Response = Array.Empty<byte>();
-
-            // add this envelope to the pool of envelopes that are listening for responses
-            MessagesWaitingForResponse.Add(env);
-
             // wait for a response, either from successfully receiving a message, or from being cancelled
-            WaitHandle.WaitAny(new[] { env.ResponseEvent, cancellationToken.WaitHandle });
+            int signaled = WaitHandle.WaitAny(new[] { env.ResponseEvent, cancellationToken.WaitHandle });
 
             // remove from listening pool anyway, as cancelled messages will still be in the pool
-            MessagesWaitingForResponse.Remove(env);
+            StopWaiting(env);
 
             // return success (true) or cancelled (false)
-            return !cancellationToken.IsCancellationRequested;
+            return signaled == 0;
         }
 
         public bool IsRawMessageTypeofNRC(Envelope env, byte nrc) 

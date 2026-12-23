@@ -28,15 +28,27 @@ namespace Diogenes
         public bool AutoIdentifyVariant { get; set; } = true;
         public float FontSize { get; set; } = 18f;
 
-        // Vitals tab
+        // live data page
         public bool UsUnits { get; set; } = false;
         public float VitalsInterval { get; set; } = 1f;
         // vital id -> chosen value key ("ECU|command|value|bit"), "" hides the vital
         public Dictionary<string, string> VitalSources { get; set; } = new Dictionary<string, string>();
         // values the user added to the dashboard ("ECU|command|value|bit")
         public List<string> PinnedValues { get; set; } = new List<string>();
-        // CBFs loaded next to the main one for the Vitals tab
+        // control units open next to the main one, CBF paths or built-in definitions
         public List<string> ExtraCbfFiles { get; set; } = new List<string>();
+
+        // what was open last time, a CBF path or a built-in definition. null = never opened anything
+        public string LastPrimary { get; set; } = null;
+        // more folders to look for the user's CBF files in, next to where they opened some from
+        public List<string> CbfFolders { get; set; } = new List<string>();
+        // swap a built-in definition for the user's matching CBF when connecting
+        public bool UseMatchingCbf { get; set; } = true;
+        // control units found by the last scan of the car
+        public List<ControlUnit> Units { get; set; } = new List<ControlUnit>();
+
+        public bool LightTheme { get; set; } = false;
+        public bool ShowLog { get; set; } = false;
 
         public static AppSettings Current { get; private set; } = Load();
 

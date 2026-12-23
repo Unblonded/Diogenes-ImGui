@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Caesar;
+using CaesarConnection.ComParam;
 using CaesarConnection.Protocol;
 
 namespace Diogenes
@@ -29,8 +30,25 @@ namespace Diogenes
         public ECUVariant Variant => IsPrimary ? Ctx.PrimaryVariant : OwnVariant;
         public bool Connected => Channel != null;
         public string Name => Ecu.Qualifier;
+        public bool IsBuiltIn => BuiltInEcus.IsBuiltIn(Path);
 
-        public IEnumerable<DiagService> Services => Variant != null ? Variant.DiagServices : Ecu.GlobalDiagServices;
+        // Which of the CBF's connections to use. Body control units often list the car's inner bus first (125 kbit/s), but
+        // the OBD port only leads to the diagnosis bus with 500 kbit/s, and the gateway passes requests on from there
+        public static ECUInterfaceSubtype BestInterface(ECU ecu) =>
+            ecu.ECUInterfaceSubtypes.FirstOrDefault(i => i.CommunicationParameters.Any(p => p.ParamName == CP.BAUDRATE && p.ComParamValue == 500000))
+            ?? ecu.ECUInterfaceSubtypes.FirstOrDefault();
+
+        // CAN ids and protocol of that connection
+        public int RequestId => FirstParam(CP.REQUEST_CANIDENTIFIER);
+        public int ResponseId => FirstParam(CP.RESPONSE_CANIDENTIFIER);
+        public bool Kwp => BestInterface(Ecu) is ECUInterfaceSubtype i && Ecu.ECUInterfaces[i.ParentInterfaceIndex].Qualifier == "KW2C3PE";
+
+        int FirstParam(string name) => BestInterface(Ecu)?.CommunicationParameters.FirstOrDefault(p => p.ParamName == name)?.ComParamValue ?? 0;
+
+        // engine readings the car said it has, null when unknown (see BuiltInEcus.ReadSupportedPids)
+        public HashSet<int> SupportedPids;
+
+        public IEnumerable<DiagService> Services => Variant != null ? Variant.DiagServices : Ecu.GlobalDiagServices.Where(s => BuiltInEcus.IsSupported(s, SupportedPids));
 
         public List<DTC> Codes => (Variant != null && Variant.DTCs.Length > 0 ? Variant.DTCs : Ecu.GlobalDTCs.ToArray())
             .Where(x => x != null).ToList();
@@ -46,6 +64,10 @@ namespace Diogenes
 
         public static EcuSlot Load(string path)
         {
+            if (BuiltInEcus.IsBuiltIn(path))
+            {
+                return new EcuSlot(false, path, BuiltInEcus.Create(path));
+            }
             byte[] bytes = File.ReadAllBytes(path);
             if (!CaesarContainer.VerifyChecksum(bytes, out _))
             {
@@ -71,11 +93,18 @@ namespace Diogenes
             return ecu.ECUVariants.FirstOrDefault(v => v.VariantPatterns.Any(p => (p.VariantID & 0xFFFF) == variantId));
         }
 
-        // extra ECUs only, runs on a background thread. Uses the CBF's first connection type, like the main one defaults to.
+        // any answer counts, even a refusal. Background thread
+        public static bool Answers(BaseProtocol channel)
+        {
+            // functional addressing asks every ECU at once, there is no single answer to wait for
+            return channel.EcuIsFunctional() || channel.Send(channel is KW2C3PE ? new byte[] { 0x3E, 0x01 } : new byte[] { 0x3E, 0x00 }).Length > 0;
+        }
+
+        // extra ECUs only, runs on a background thread
         public void Connect(CaesarConnection.Connection connection, TextWriter trace)
         {
             Error = null;
-            var iface = Ecu.ECUInterfaceSubtypes.FirstOrDefault();
+            var iface = BestInterface(Ecu);
             if (iface is null)
             {
                 Error = "This CBF file does not list any connection types.";
@@ -85,12 +114,24 @@ namespace Diogenes
             string diagProtocol = Ecu.ECUInterfaces[iface.ParentInterfaceIndex].Qualifier;
             try
             {
-                OwnChannel = connection.OpenChannel(physicalProtocol, diagProtocol, ComParamsFor(Ecu, iface), trace);
+                OwnChannel = connection.OpenChannel(physicalProtocol, diagProtocol, ComParamsFor(Ecu, iface), trace, passive: IsBuiltIn);
             }
             catch (Exception ex)
             {
                 OwnChannel = null;
                 Error = ex.Message;
+                return;
+            }
+            if (!Answers(OwnChannel))
+            {
+                Disconnect();
+                Error = "no answer";
+                return;
+            }
+            ReadSupportedPids();
+            // built-in definitions fit every version
+            if (IsBuiltIn)
+            {
                 return;
             }
             try
@@ -101,6 +142,16 @@ namespace Diogenes
             {
                 // not fatal: the ECU-wide command list is used instead
                 OwnVariant = null;
+            }
+        }
+
+        // Engines have these next to what their CBF describes, see VitalsTab. Background thread
+        public void ReadSupportedPids()
+        {
+            SupportedPids = null;
+            if (RequestId == 0x7E0 && !Kwp && Channel != null)
+            {
+                SupportedPids = BuiltInEcus.ReadSupportedPids(request => Channel.Send(request));
             }
         }
 

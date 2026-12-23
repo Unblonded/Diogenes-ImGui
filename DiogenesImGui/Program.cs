@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Drawing;
 using System.IO;
 using Diogenes.Translation;
 using Diogenes.UI;
@@ -38,9 +37,7 @@ namespace Diogenes
 
             OnlineTranslator.Start();
 
-            // "--simulate" fills the Vitals tab with made-up readings, to try the dashboard without a car
-            VitalsTab.Simulate = Array.IndexOf(args, "--simulate") >= 0;
-            string commandLinePath = Array.Find(args, a => a != "--simulate");
+            var start = StartOptions.Parse(args);
 
             // open at three quarters of the screen, centered, with the UI scaled to match the screen
             var (screenWidth, screenHeight) = DetectUiScale();
@@ -91,8 +88,9 @@ namespace Diogenes
                 {
                     controller = new ImGuiController(gl, window, input, ConfigureIO);
                 }
-                Theme.Apply();
-                app = new App(log, commandLinePath);
+                Theme.ApplySizes();
+                Theme.ApplyColors(AppSettings.Current.LightTheme);
+                app = new App(log, start);
             };
 
             window.FramebufferResize += size => gl?.Viewport(size);
@@ -100,7 +98,7 @@ namespace Diogenes
             window.Render += delta =>
             {
                 controller.Update((float)delta);
-                gl.ClearColor(Color.FromArgb(255, 9, 11, 16));
+                gl.ClearColor(Theme.Bg.X, Theme.Bg.Y, Theme.Bg.Z, 1);
                 gl.Clear(ClearBufferMask.ColorBufferBit);
                 app.Draw();
                 controller.Render();
@@ -108,6 +106,11 @@ namespace Diogenes
 
             window.Closing += () =>
             {
+                if (app != null && !app.MayClose())
+                {
+                    window.IsClosing = false;
+                    return;
+                }
                 app?.Shutdown();
                 OnlineTranslator.Flush();
 

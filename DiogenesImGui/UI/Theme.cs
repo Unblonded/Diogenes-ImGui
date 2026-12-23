@@ -3,25 +3,44 @@ using ImGuiNET;
 
 namespace Diogenes.UI
 {
-    // Dark "instrument cluster" look: near-black blue background, raised cards, cyan accent,
-    // and bright status colors that read at a glance.
+    // Graphite workshop-tool look with one calm blue accent, so the status colors are what stands out.
+    // There is a light version for reading the screen outdoors.
     public static class Theme
     {
-        public static readonly Vector4 Accent = Rgb(0x2D, 0xD4, 0xFF);
-        public static readonly Vector4 Accent2 = Rgb(0x8B, 0x5C, 0xF6);
-        public static readonly Vector4 Good = Rgb(0x34, 0xD3, 0x99);
-        public static readonly Vector4 Warn = Rgb(0xFB, 0xBF, 0x24);
-        public static readonly Vector4 Bad = Rgb(0xFF, 0x5C, 0x6C);
-        public static readonly Vector4 Dim = Rgb(0x83, 0x8D, 0xA3);
-        public static readonly Vector4 Modified = Rgb(0xFF, 0x8C, 0x3A);
+        public static bool IsLight { get; private set; }
 
-        public static readonly Vector4 Bg = Rgb(0x09, 0x0B, 0x10);
-        public static readonly Vector4 Panel = Rgb(0x0F, 0x13, 0x1B);
-        public static readonly Vector4 Card = Rgb(0x14, 0x19, 0x23);
-        public static readonly Vector4 CardHover = Rgb(0x19, 0x20, 0x2D);
-        public static readonly Vector4 Border = Rgb(0x22, 0x2A, 0x39);
-        public static readonly Vector4 Track = Rgb(0x1E, 0x25, 0x33);
-        public static readonly Vector4 Text = Rgb(0xE8, 0xEC, 0xF4);
+        public static Vector4 Accent, Accent2, Good, Warn, Bad, Dim, Modified;
+        public static Vector4 Bg, Panel, Card, CardHover, Border, Track, Text;
+        static Vector4 Field, FieldHover, FieldActive, ButtonColor, ButtonHover, Grab, GrabHover, RowAlt;
+
+        static void PickColors(bool light)
+        {
+            IsLight = light;
+            Accent = light ? Rgb(0x0B, 0x66, 0xC3) : Rgb(0x4C, 0xA6, 0xFF);
+            Accent2 = light ? Rgb(0x6B, 0x4B, 0xC8) : Rgb(0xA7, 0x8B, 0xFA);
+            Good = light ? Rgb(0x15, 0x80, 0x4A) : Rgb(0x45, 0xC9, 0x8A);
+            Warn = light ? Rgb(0xA8, 0x60, 0x00) : Rgb(0xF2, 0xB3, 0x3D);
+            Bad = light ? Rgb(0xC6, 0x28, 0x28) : Rgb(0xF7, 0x64, 0x64);
+            Dim = light ? Rgb(0x5C, 0x66, 0x73) : Rgb(0x8E, 0x98, 0xA6);
+            Modified = light ? Rgb(0xB4, 0x4C, 0x00) : Rgb(0xFF, 0x94, 0x4D);
+
+            Bg = light ? Rgb(0xF1, 0xF3, 0xF6) : Rgb(0x0F, 0x11, 0x14);
+            Panel = light ? Rgb(0xE7, 0xEA, 0xEF) : Rgb(0x14, 0x17, 0x1B);
+            Card = light ? Rgb(0xFF, 0xFF, 0xFF) : Rgb(0x1A, 0x1E, 0x23);
+            CardHover = light ? Rgb(0xF6, 0xF8, 0xFB) : Rgb(0x20, 0x25, 0x2B);
+            Border = light ? Rgb(0xD3, 0xD9, 0xE1) : Rgb(0x2A, 0x30, 0x38);
+            Track = light ? Rgb(0xDF, 0xE4, 0xEA) : Rgb(0x2A, 0x30, 0x38);
+            Text = light ? Rgb(0x17, 0x1C, 0x22) : Rgb(0xEC, 0xEF, 0xF3);
+
+            Field = light ? Rgb(0xFF, 0xFF, 0xFF) : Rgb(0x22, 0x27, 0x2E);
+            FieldHover = light ? Rgb(0xF3, 0xF7, 0xFC) : Rgb(0x2A, 0x30, 0x38);
+            FieldActive = light ? Rgb(0xE8, 0xF1, 0xFB) : Rgb(0x31, 0x38, 0x42);
+            ButtonColor = light ? Rgb(0xE1, 0xE6, 0xEC) : Rgb(0x26, 0x2B, 0x33);
+            ButtonHover = light ? Rgb(0xD3, 0xDA, 0xE3) : Rgb(0x32, 0x39, 0x43);
+            Grab = light ? Rgb(0xC2, 0xCA, 0xD4) : Rgb(0x38, 0x40, 0x4A);
+            GrabHover = light ? Rgb(0xA9, 0xB3, 0xBF) : Rgb(0x48, 0x52, 0x5E);
+            RowAlt = light ? new Vector4(0, 0, 0, 0.025f) : new Vector4(1, 1, 1, 0.022f);
+        }
 
         static Vector4 Rgb(int r, int g, int b, float a = 1f) => new Vector4(r / 255f, g / 255f, b / 255f, a);
 
@@ -29,16 +48,16 @@ namespace Diogenes.UI
 
         public static uint U32(Vector4 c) => ImGui.ColorConvertFloat4ToU32(c);
 
-        public static void Apply()
+        // once at startup: spacing and shapes
+        public static void ApplySizes()
         {
-            ImGui.StyleColorsDark();
             var style = ImGui.GetStyle();
             style.WindowRounding = 0;
-            style.ChildRounding = 12;
-            style.FrameRounding = 8;
-            style.PopupRounding = 10;
-            style.GrabRounding = 8;
-            style.TabRounding = 8;
+            style.ChildRounding = 8;
+            style.FrameRounding = 6;
+            style.PopupRounding = 8;
+            style.GrabRounding = 5;
+            style.TabRounding = 6;
             style.ScrollbarRounding = 8;
             style.WindowBorderSize = 0;
             style.ChildBorderSize = 1;
@@ -57,8 +76,23 @@ namespace Diogenes.UI
 
             // spacing, rounding and scrollbars grow with the screen like the font does
             style.ScaleAllSizes(Widgets.UiScale);
+        }
 
-            var c = style.Colors;
+        // whenever the light / dark setting changes
+        public static void ApplyColors(bool light)
+        {
+            PickColors(light);
+            // white fields on white cards need an outline
+            ImGui.GetStyle().FrameBorderSize = light ? 1 : 0;
+            if (light)
+            {
+                ImGui.StyleColorsLight();
+            }
+            else
+            {
+                ImGui.StyleColorsDark();
+            }
+            var c = ImGui.GetStyle().Colors;
             c[(int)ImGuiCol.Text] = Text;
             c[(int)ImGuiCol.TextDisabled] = Dim;
             c[(int)ImGuiCol.WindowBg] = Bg;
@@ -66,21 +100,21 @@ namespace Diogenes.UI
             c[(int)ImGuiCol.PopupBg] = WithAlpha(Card, 0.98f);
             c[(int)ImGuiCol.Border] = Border;
             c[(int)ImGuiCol.BorderShadow] = Vector4.Zero;
-            c[(int)ImGuiCol.FrameBg] = Rgb(0x1A, 0x20, 0x2C);
-            c[(int)ImGuiCol.FrameBgHovered] = Rgb(0x21, 0x29, 0x38);
-            c[(int)ImGuiCol.FrameBgActive] = Rgb(0x27, 0x31, 0x43);
+            c[(int)ImGuiCol.FrameBg] = Field;
+            c[(int)ImGuiCol.FrameBgHovered] = FieldHover;
+            c[(int)ImGuiCol.FrameBgActive] = FieldActive;
             c[(int)ImGuiCol.TitleBg] = Panel;
             c[(int)ImGuiCol.TitleBgActive] = Panel;
             c[(int)ImGuiCol.MenuBarBg] = Panel;
             c[(int)ImGuiCol.ScrollbarBg] = Vector4.Zero;
-            c[(int)ImGuiCol.ScrollbarGrab] = Rgb(0x2A, 0x33, 0x45);
-            c[(int)ImGuiCol.ScrollbarGrabHovered] = Rgb(0x36, 0x41, 0x57);
+            c[(int)ImGuiCol.ScrollbarGrab] = Grab;
+            c[(int)ImGuiCol.ScrollbarGrabHovered] = GrabHover;
             c[(int)ImGuiCol.ScrollbarGrabActive] = Accent;
             c[(int)ImGuiCol.CheckMark] = Accent;
             c[(int)ImGuiCol.SliderGrab] = Accent;
             c[(int)ImGuiCol.SliderGrabActive] = Text;
-            c[(int)ImGuiCol.Button] = Rgb(0x1C, 0x23, 0x31);
-            c[(int)ImGuiCol.ButtonHovered] = Rgb(0x25, 0x2F, 0x42);
+            c[(int)ImGuiCol.Button] = ButtonColor;
+            c[(int)ImGuiCol.ButtonHovered] = ButtonHover;
             c[(int)ImGuiCol.ButtonActive] = WithAlpha(Accent, 0.55f);
             c[(int)ImGuiCol.Header] = WithAlpha(Accent, 0.16f);
             c[(int)ImGuiCol.HeaderHovered] = WithAlpha(Accent, 0.24f);
@@ -98,14 +132,14 @@ namespace Diogenes.UI
             c[(int)ImGuiCol.TabUnfocusedActive] = WithAlpha(Accent, 0.14f);
             c[(int)ImGuiCol.PlotLines] = Accent;
             c[(int)ImGuiCol.PlotHistogram] = Accent;
-            c[(int)ImGuiCol.TableHeaderBg] = Rgb(0x17, 0x1D, 0x29);
+            c[(int)ImGuiCol.TableHeaderBg] = Panel;
             c[(int)ImGuiCol.TableBorderStrong] = Border;
             c[(int)ImGuiCol.TableBorderLight] = WithAlpha(Border, 0.6f);
             c[(int)ImGuiCol.TableRowBg] = Vector4.Zero;
-            c[(int)ImGuiCol.TableRowBgAlt] = new Vector4(1f, 1f, 1f, 0.025f);
+            c[(int)ImGuiCol.TableRowBgAlt] = RowAlt;
             c[(int)ImGuiCol.TextSelectedBg] = WithAlpha(Accent, 0.30f);
             c[(int)ImGuiCol.NavHighlight] = Accent;
-            c[(int)ImGuiCol.ModalWindowDimBg] = new Vector4(0, 0, 0, 0.6f);
+            c[(int)ImGuiCol.ModalWindowDimBg] = new Vector4(0, 0, 0, light ? 0.35f : 0.6f);
         }
     }
 }

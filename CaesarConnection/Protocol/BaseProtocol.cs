@@ -17,6 +17,10 @@ namespace CaesarConnection.Protocol
         public BaseChannel Channel;
         public ParameterSet ComParameters;
 
+        // passive: only sends what it is asked to. No session change or tester present when it opens, which is all
+        // that standard OBD-II requests and a quick look at every control unit need
+        public bool Passive = false;
+
         public enum DataFormatCompression : int 
         {
             NoCompression = 0,
@@ -37,7 +41,7 @@ namespace CaesarConnection.Protocol
             return new List<ParameterMapping>();
         }
 
-        public static BaseProtocol Create(string physicalProtocol, string diagProtocol, BaseDevice device, Dictionary<string, int> cpTuple, System.IO.TextWriter traceWriter)
+        public static BaseProtocol Create(string physicalProtocol, string diagProtocol, BaseDevice device, Dictionary<string, int> cpTuple, System.IO.TextWriter traceWriter, bool passive = false)
         {
             // check if the selected device supports the current protocol, throws an exception if not
             device.EnsurePhysicalProtocolCompatibility(physicalProtocol);
@@ -66,6 +70,7 @@ namespace CaesarConnection.Protocol
             protocol.DiagnosticProtocol = diagProtocol;
             protocol.Device = device;
             protocol.ComParameters = cp;
+            protocol.Passive = passive;
 
             // create the physical channel
             protocol.Channel = device.CreateChannel(cp, traceWriter);

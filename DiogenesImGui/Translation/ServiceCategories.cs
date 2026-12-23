@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Caesar;
 
 namespace Diogenes.Translation
@@ -130,6 +131,15 @@ namespace Diogenes.Translation
                 return Category.Script;
             }
             return Category.Other;
+        }
+
+        // Commands that can leave a control unit useless: they wipe its memory or coding, or lock it to a key or car.
+        // Nobody needs these for repairs, and there is no way back without Mercedes' own servers
+        static readonly Regex DestructiveName = new Regex("zerstoer|odo_(reset|vorsetzen)|kombi_einlernen|ruecksetzen_der_globalen|del_varcod|erase_(code|flash|mem|eeprom)|erasememory|eeprom_block|notlaufvariante|transportschutz|flashprog|fbs|wegfahrsperr|immobili[sz]|personali[sz]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        public static bool IsDestructive(DiagService ds)
+        {
+            return Of(ds) is not (Category.ReadValue or Category.ReadCoding) && DestructiveName.IsMatch(ds.Qualifier ?? "");
         }
 
         // UDS / KWP negative response codes in plain words

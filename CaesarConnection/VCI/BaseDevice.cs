@@ -43,6 +43,15 @@ namespace CaesarConnection.VCI
             throw new Exception($"BaseDevice: unable to create channel");
         }
 
+        // see Connection.OpenCanBus
+        public virtual CanBus OpenCanBus(int baudrate)
+        {
+            throw new Exception($"{Name} can't send raw CAN frames");
+        }
+
+        // see Connection.KeepBusOpen
+        public virtual bool KeepBusOpen { get; set; }
+
         public virtual void ReleaseChannel(BaseChannel channel, ParameterSet cp = null)
         {
             Channels.Remove(channel);

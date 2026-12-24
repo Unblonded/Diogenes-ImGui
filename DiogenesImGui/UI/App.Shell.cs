@@ -109,6 +109,12 @@ namespace Diogenes.UI
                 PendingDisconnect = false;
                 CloseConnection();
             }
+            if (AfterDisconnect != null && !PendingDisconnect && !busy && Ctx.Connection is null)
+            {
+                var action = AfterDisconnect;
+                AfterDisconnect = null;
+                action();
+            }
             if (WaitingJob != null && !busy)
             {
                 var job = WaitingJob;
@@ -253,7 +259,8 @@ namespace Diogenes.UI
                 case Page.Gearbox: Gearbox.Draw(); break;
                 case Page.Faults: Faults.Draw(); break;
                 case Page.Commands: DrawUnitPage("Commands", "Every command this control unit understands. Green ones only read.", Commands.Draw); break;
-                case Page.Coding: DrawUnitPage("Coding", "Which equipment and behavior the control unit is set up for.", Coding.Draw); break;
+                case Page.AmgMenu: AmgMenu.Draw(); break;
+                case Page.Coding: DrawUnitPage("Unit coding", "Which equipment and behavior the control unit is set up for.", Coding.Draw); break;
                 case Page.Memory: DrawUnitPage("Memory", "Raw access to the control unit's memory. Most of them have to be unlocked first.", Memory.Draw); break;
                 case Page.Flash: DrawUnitPage("Flash", "Replaces the control unit's software.", Flash.Draw); break;
                 case Page.CodeLookup: DrawUnitPage("Fault code lookup", "Every fault code this CBF knows, whether the car has it or not.", FaultCodes.Draw); break;
@@ -589,6 +596,18 @@ namespace Diogenes.UI
 
         void DrawSidebar()
         {
+            // settings stay at the bottom, the list above scrolls when the window is too low for it
+            float row = ImGui.GetFrameHeight() + Widgets.S(2) + ImGui.GetStyle().ItemSpacing.Y;
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, Vector4.Zero);
+            ImGui.BeginChild("pages", new Vector2(0, -row));
+            DrawPageList();
+            ImGui.EndChild();
+            ImGui.PopStyleColor();
+            Nav(Page.Settings, Icons.Tools, "Settings");
+        }
+
+        void DrawPageList()
+        {
             NavGroup("Whole car");
             Nav(Page.QuickTest, Icons.CheckList, "Quick test");
             Nav(Page.Faults, Icons.Warning, "Faults", TotalFaults);
@@ -597,20 +616,22 @@ namespace Diogenes.UI
             Nav(Page.Service, Icons.CheckCircle, "Service");
             Nav(Page.Gearbox, Icons.Cog, "7G-Tronic");
             ImGui.Dummy(new Vector2(0, Widgets.S(8)));
+            NavGroup("Codings");
+            if (AmgMenuApp.Supported)
+            {
+                Nav(Page.AmgMenu, Icons.Speedometer, "AMG menu");
+            }
+            Nav(Page.Coding, Icons.Tune, "Unit coding");
+            ImGui.Dummy(new Vector2(0, Widgets.S(8)));
             NavGroup("One control unit");
             Nav(Page.Unit, Icons.Car, "Control unit");
             Nav(Page.Commands, Icons.Terminal, "Commands");
-            Nav(Page.Coding, Icons.Tune, "Coding");
             Nav(Page.Memory, Icons.Chip, "Memory");
             if (Settings.AdvancedMode)
             {
                 Nav(Page.Flash, Icons.Download, "Flash");
                 Nav(Page.CodeLookup, Icons.Book, "Fault code lookup");
             }
-
-            float row = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.Y;
-            ImGui.SetCursorPosY(Math.Max(ImGui.GetCursorPosY(), ImGui.GetWindowHeight() - row - Widgets.S(8)));
-            Nav(Page.Settings, Icons.Tools, "Settings");
         }
 
         static void NavGroup(string text)
@@ -959,9 +980,13 @@ namespace Diogenes.UI
             AddPage(Page.Activations, Icons.Play, "Activations", "Open the trunk, lower the suspension, lights, horn, gauges");
             AddPage(Page.Service, Icons.CheckCircle, "Service", "Reset the service indicator, see the service history, teach in parts");
             AddPage(Page.Gearbox, Icons.Cog, "7G-Tronic", "Fluid temperature and level, gears, pressures, adaptation");
+            if (AmgMenuApp.Supported)
+            {
+                AddPage(Page.AmgMenu, Icons.Speedometer, "AMG menu", "Pick the AMG display's config and open amg-menu");
+            }
             AddPage(Page.Unit, Icons.Car, "Control unit", "Everything one control unit can do, on tabs");
             AddPage(Page.Commands, Icons.Terminal, "Commands", "Everything one control unit understands");
-            AddPage(Page.Coding, Icons.Tune, "Coding", "Equipment and settings of one control unit");
+            AddPage(Page.Coding, Icons.Tune, "Unit coding", "Equipment and settings of one control unit");
             AddPage(Page.Memory, Icons.Chip, "Memory", "Raw memory of one control unit");
             AddPage(Page.Settings, Icons.Tools, "Settings", "Appearance, units, CBF folders, adapter");
             if (!Busy)

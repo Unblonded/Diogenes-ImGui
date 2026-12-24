@@ -22,6 +22,7 @@ namespace Diogenes.UI
         Gearbox,
         Faults,
         Commands,
+        AmgMenu,
         Coding,
         Memory,
         Flash,
@@ -43,6 +44,7 @@ namespace Diogenes.UI
         readonly UnitPage Unit;
         readonly ActivationsPage Activations;
         readonly ServicePage Service;
+        readonly AmgMenuPage AmgMenu;
         readonly VitalsTab Vitals;
         readonly GearboxPage Gearbox;
         readonly FaultsPage Faults;
@@ -67,6 +69,7 @@ namespace Diogenes.UI
         volatile bool busyQuiet = false;   // routine background reads (live values) that shouldn't show or block buttons
         Action WaitingJob = null;          // started as soon as the live read that's in the way is done
         bool PendingDisconnect = false;
+        Action AfterDisconnect = null;
         string BusyLabel = "";
         readonly ConcurrentQueue<Action> MainThreadQueue = new ConcurrentQueue<Action>();
 
@@ -104,6 +107,7 @@ namespace Diogenes.UI
             Unit = new UnitPage(this, Coding.Draw, Commands.Draw);
             Activations = new ActivationsPage(this);
             Service = new ServicePage(this);
+            AmgMenu = new AmgMenuPage(this);
             FaultCodes = new FaultCodesTab(this);
 
             Console.WriteLine("Diogenes II (ImGui edition). Pick your adapter and press Start diagnosis, no CBF file needed.");
@@ -779,6 +783,13 @@ namespace Diogenes.UI
             {
                 CloseConnection();
             }
+        }
+
+        // frees the cable for another program, then runs the action on the main thread
+        public void WhenDisconnected(Action action)
+        {
+            AfterDisconnect = action;
+            Disconnect();
         }
 
         public void CloseConnection()

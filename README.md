@@ -39,7 +39,8 @@ Every push to this branch is built by GitHub Actions and published as a release 
 | **Service** | When the next service is due, resetting it (with the oil used), undoing that, the service history, and teaching parts in after repairs |
 | **7G-Tronic** | The 722.9 gearbox: fluid temperature and level check, gears, pressures, adaptation |
 | **Control unit** | One control unit with its identification, faults, actual values, activations, procedures, coding and commands |
-| **Coding** | Read and change what a control unit is set up for. The old coding is saved first and can be put back |
+| **AMG menu** (Mac) | Pick a config for the AMG display in the IC204 instrument cluster and open [amg-menu](https://github.com/Unblonded/amg-menu), a separate app that writes it to the car |
+| **Unit coding** | Read and change what a control unit is set up for. The old coding is saved first and can be put back |
 | **Commands, Memory, Flash** | The tools of Diogenes II |
 
 ### With and without CBF files

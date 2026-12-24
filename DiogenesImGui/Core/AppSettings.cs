@@ -47,6 +47,9 @@ namespace Diogenes
         // control units found by the last scan of the car
         public List<ControlUnit> Units { get; set; } = new List<ControlUnit>();
 
+        // where the user said the amg-menu app is, null looks in the usual places
+        public string AmgMenuApp { get; set; } = null;
+
         public bool LightTheme { get; set; } = false;
         public bool ShowLog { get; set; } = false;
 
